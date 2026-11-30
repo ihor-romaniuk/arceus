@@ -213,18 +213,31 @@ def ssh(address: str, script: str, args: dict) -> dict:
         answer = json.loads(done.stdout)
     except json.JSONDecodeError:
         answer = None
-    if not well_formed(answer):
+    if not well_formed(answer, args):
         return {"unreachable": f"answered something else than its read: {done.stdout[:200]!r}"}
     return answer
 
 
-def well_formed(answer) -> bool:
-    """Whether a server's answer has what SERVER_READ always prints, of the types it prints them."""
-    host = answer.get("code_host") if isinstance(answer, dict) else None
-    return (isinstance(host, dict) and isinstance(host.get("url"), str) and isinstance(host.get("group"), str)
-            and isinstance(host.get("projects"), list) and isinstance(host.get("exclude_repos"), list)
-            and isinstance(answer.get("bots"), list) and isinstance(answer.get("key"), str)
-            and isinstance(answer.get("files"), dict))
+def well_formed(answer, args: dict) -> bool:
+    """Whether a server's answer has everything SERVER_READ prints for this read, of the types it prints them."""
+    if not isinstance(answer, dict):
+        return False
+    host, files = answer.get("code_host"), answer.get("files")
+    text = (str, type(None))
+    shaped = (isinstance(host, dict) and isinstance(host.get("url"), str) and isinstance(host.get("group"), str)
+              and isinstance(host.get("projects"), list) and isinstance(host.get("exclude_repos"), list)
+              and isinstance(answer.get("bots"), list) and isinstance(answer.get("key"), str)
+              and isinstance(files, dict) and "project_notes" in files
+              and all(isinstance(value, text) for value in files.values()))
+    if shaped and args.get("full"):
+        shaped = (all(role in files for role in ("architect", "qa", "secops"))
+                  and isinstance(answer.get("agent_notes", 0), text) and isinstance(answer.get("clones"), list))
+    if shaped and args.get("since"):
+        tasks = answer.get("tasks")
+        shaped = isinstance(tasks, list) and all(
+            isinstance(task, dict) and isinstance(task.get("task_id"), str) and isinstance(task.get("state"), str)
+            for task in tasks)
+    return shaped
 
 
 def read_server(address: str, since: str | None, full: bool) -> dict:
@@ -246,7 +259,13 @@ def keyed(texts: list[str], key: str) -> bool:
 
 
 def finished(mr: dict) -> str:
-    return (mr.get("merged_at") or mr.get("closed_at") or mr["updated_at"])[:10]
+    return mr.get("merged_at") or mr.get("closed_at") or mr["updated_at"]
+
+
+def moment(text: str) -> dt.datetime:
+    """An ISO time or date as an aware time: GitLab writes Z, coach writes +00:00, a bare date is its midnight UTC."""
+    value = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    return value if value.tzinfo else value.replace(tzinfo=dt.timezone.utc)
 
 
 def read_mr(gitlab: GitLab, mr: dict, key: str, bots: set[str], named: bool) -> dict | None:
@@ -359,7 +378,10 @@ def check(data: dict, lessons: list[dict]) -> list[str]:
     refs = {mr["ref"] for mr in data["mrs"]}
     tasks = {task["task_id"]: task for task in data["server"].get("tasks", [])}
     finished_on = {mr["ref"]: mr["finished"] for mr in data["mrs"]}
-    rejected = {lesson["id"]: lesson["at"] for lesson in data["earlier_lessons"] if lesson["decision"] == "rejected"}
+    rejected = {lesson["id"]: lesson.get("decided") or lesson["at"]
+                for lesson in data["earlier_lessons"] if lesson["decision"] == "rejected"}
+    ids = [lesson.get("id") for lesson in lessons]
+    errors += [f"two lessons share the id {i}" for i in sorted({i for i in ids if i and ids.count(i) > 1})]
     allowed = {"kind": ("review", "audit"), "level": ("project", "arceus")}
     for i, lesson in enumerate(lessons, 1):
         where = f"lesson {i} ({lesson.get('id', '?')})"
@@ -383,7 +405,8 @@ def check(data: dict, lessons: list[dict]) -> list[str]:
                 errors.append(f"{where}: {item} names nothing that was read")
         if lesson.get("kind") == "review" and len(cited) < 2 and not failed:
             errors.append(f"{where}: a review lesson needs two merge requests or a task that failed")
-        if lesson.get("id") in rejected and not any(finished_on.get(ref, "") > rejected[lesson["id"]] for ref in cited):
+        if lesson.get("id") in rejected and not any(
+                moment(finished_on[ref]) > moment(rejected[lesson["id"]]) for ref in cited if ref in finished_on):
             errors.append(f"{where}: rejected on {rejected[lesson['id']]}; it comes back only with a newer merge request")
     return errors
 
@@ -436,6 +459,11 @@ def cmd_record(args) -> int:
     wrong = [n for n, _, _ in decided if not (n.isdigit() and 1 <= int(n) <= len(lessons))]
     if wrong:
         sys.exit(f"coach: no lesson {', '.join(wrong)}; there are {len(lessons)}")
+    given = [int(n) for n, _, _ in decided]
+    twice = sorted({str(n) for n in given if given.count(n) > 1})
+    if twice:
+        sys.exit(f"coach: lesson {', '.join(twice)} has two decisions; give one")
+    decided_at = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
     registry = load_registry()
     kept = {lesson["id"]: lesson for lesson in registry["lessons"].get(name, [])}
     applied, superseded = [], []
@@ -446,6 +474,7 @@ def cmd_record(args) -> int:
             continue
         applied.append({"number": int(number), "id": lesson["id"], "decision": decision})
         kept[lesson["id"]] = {"id": lesson["id"], "title": lesson["title"], "level": lesson["level"], "at": today,
+                              "decided": decided_at,
                               "run": data["collected_at"], "decision": decision, "reason": reason,
                               "evidence": sorted({item["mr"] for item in lesson["evidence"] if "mr" in item})}
     registry["lessons"][name] = list(kept.values())
@@ -559,7 +588,7 @@ def evidence_html(data: dict, item: dict) -> str:
 def strip_html(data: dict, evidence: list[dict]) -> str:
     """Where the lesson's merge requests fell in time, when there are two or more."""
     cited = {item.get("mr") for item in evidence}
-    dates = sorted(dt.date.fromisoformat(mr["finished"]) for mr in data["mrs"] if mr["ref"] in cited)
+    dates = sorted(dt.date.fromisoformat(mr["finished"][:10]) for mr in data["mrs"] if mr["ref"] in cited)
     if len(dates) < 2:
         return ""
     span = max((dates[-1] - dates[0]).days, 1)

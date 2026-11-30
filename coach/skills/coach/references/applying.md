@@ -1,8 +1,8 @@
 # Applying the taken lessons
 
-One merge request per touched repository per run, each lesson its own commit. Branch `coach/<YYYY-MM-DD>`; title and commit subjects carry the ticket key, or `[COACH]` without one, which the person replaces in the title and description later.
+One merge request per touched repository per run, each lesson its own commit. Branch `coach/<the run folder's name>`, so another run opens its own merge requests and a retry of this one finds its own; title and commit subjects carry the ticket key, or `[COACH]` without one, which the person replaces in the title and description later.
 
-**A project repository.** Work in the person's own clone, never in coach's cache. Branch from the default branch, apply each lesson's change, run the repository's own lint or tests for what changed, push, then `coach.py mr <project> <repo> --branch coach/<date> --title "<KEY> …" --description-file FILE`. The description is in `language` of `input.json`: one line per lesson with the merge requests it came from.
+**A project repository.** Work in the person's own clone, never in coach's cache. Branch from the default branch, apply each lesson's change, run the repository's own lint or tests for what changed, push, then `coach.py mr <project> <repo> --branch coach/<run> --title "<KEY> …" --description-file FILE`. The description is in `language` of `input.json`: one line per lesson with the merge requests it came from.
 
 **Arceus.** Every `arceus` lesson goes into one open coach pull request against the upstream of the Arceus checkout (registry `arceus`). Look for it with `gh pr list --author @me --search "head:coach/"` there; add commits to its branch when there is one, else branch from the upstream's main and `gh pr create`. Without push rights upstream, push to your fork and open the pull request from it. The description names the projects each `config/agent-notes.md` change was checked against.
 

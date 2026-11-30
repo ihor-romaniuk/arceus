@@ -119,6 +119,7 @@ def test_the_server_is_read_through_the_runners_config_and_nothing_is_written(tm
     assert got["agent_notes"] == "rules\n"
     assert sorted(got["clones"]) == ["app", "devbox/k3d"]
     assert [t["task_id"] for t in got["tasks"]] == ["GH-1400"]
+    assert coach.well_formed(got, {"since": "2026-11-01", "full": True})  # what the real read prints passes
 
 
 def test_an_unreachable_server_is_reported_not_raised(monkeypatch):
@@ -199,11 +200,26 @@ def test_a_first_full_run_reads_what_a_named_run_reviewed_before_it(tmp_path, mo
     assert [m["ref"] for m in coach.load_json(runs[0] / "input.json")["mrs"]] == ["acme/app!1"]
 
 
-@pytest.mark.parametrize("answer", ["[]", "null", '{"files": {}}', '{"code_host": {}}',
-                                    '{"code_host": {"url": "u", "group": "", "projects": [], "exclude_repos": []}}'])
-def test_a_server_that_answers_something_else_is_unreachable(monkeypatch, answer):
-    monkeypatch.setattr(coach.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess([], 0, answer, ""))
-    assert "unreachable" in coach.ssh("u@vm", "", {})
+BASIC = {"code_host": SERVER["code_host"], "bots": ["agent"], "key": "GH", "files": {"project_notes": None}}
+
+
+@pytest.mark.parametrize("answer, read", [
+    ([], {}), (None, {}), ({"files": {}}, {}), ({"code_host": {}}, {}),
+    ({**BASIC, "files": {}}, {}),  # no project notes at all
+    ({**BASIC, "tasks": None}, {"since": "2026-11-01"}),
+    ({**BASIC, "tasks": [{"state": "failed"}]}, {"since": "2026-11-01"}),
+    ({**BASIC, "agent_notes": None, "clones": []}, {"full": True}),  # the roles' instructions missing
+])
+def test_a_server_that_answers_less_than_it_was_asked_is_unreachable(monkeypatch, answer, read):
+    printed = json.dumps(answer)
+    monkeypatch.setattr(coach.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess([], 0, printed, ""))
+    assert "unreachable" in coach.ssh("u@vm", "", read)
+
+
+def test_a_whole_answer_is_read():
+    full = {**BASIC, "files": {"project_notes": "n", "architect": None, "qa": None, "secops": None},
+            "agent_notes": None, "clones": [], "tasks": [{"task_id": "GH-1", "state": "done"}]}
+    assert coach.well_formed(full, {"since": "2026-11-01", "full": True})
 
 
 def collected(**over):
@@ -345,10 +361,23 @@ def test_a_lesson_number_that_does_not_exist_changes_nothing(tmp_path, numbers):
     assert (coach.HOME / "registry.json").read_text() == before
 
 
-def test_a_rejected_lesson_comes_back_only_with_a_newer_merge_request():
-    earlier = [{"id": "waits", "decision": "rejected", "at": "2026-11-11", "reason": "one-off"}]
-    assert coach.check(collected(earlier_lessons=earlier), [lesson()]) == []  # acme/app!2 finished on 11-12
-    assert coach.check(collected(earlier_lessons=[{**earlier[0], "at": "2026-11-12"}]), [lesson()])
+def test_a_rejected_lesson_comes_back_only_with_a_merge_request_finished_after_the_decision():
+    data = collected()
+    data["mrs"][1]["finished"] = "2026-11-12T15:00:00Z"
+    rejected = {"id": "waits", "decision": "rejected", "at": "2026-11-12", "reason": "one-off"}
+    assert coach.check({**data, "earlier_lessons": [{**rejected, "decided": "2026-11-12T14:00:00+00:00"}]},
+                       [lesson()]) == []  # the same day, an hour later
+    assert coach.check({**data, "earlier_lessons": [{**rejected, "decided": "2026-11-12T16:00:00+00:00"}]},
+                       [lesson()])  # the same day, an hour earlier
+
+
+def test_two_lessons_with_one_id_are_refused_and_one_lesson_gets_one_decision(tmp_path):
+    assert coach.check(collected(), [lesson(), lesson(title="again")])
+    folder = run_folder(tmp_path, collected(), [lesson(), lesson(id="other")])
+    before = (coach.HOME / "registry.json").read_text()
+    with pytest.raises(SystemExit, match="two decisions"):
+        coach.main(["record", str(folder), "--take", "1", "--reject", "1=no"])
+    assert (coach.HOME / "registry.json").read_text() == before
 
 
 def test_the_token_goes_only_over_tls_and_never_follows_a_redirect(monkeypatch):
