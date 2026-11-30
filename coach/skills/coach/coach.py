@@ -227,7 +227,7 @@ def well_formed(answer, args: dict) -> bool:
         return False
     host, files = answer.get("code_host"), answer.get("files")
     shaped = (isinstance(host, dict) and isinstance(host.get("url"), str) and isinstance(host.get("group"), str)
-              and names(host.get("projects")) and names(host.get("exclude_repos")) and names(answer.get("bots"))
+              and isinstance(host.get("include_subgroups"), bool) and names(host.get("projects")) and names(host.get("exclude_repos")) and names(answer.get("bots"))
               and isinstance(answer.get("key"), str) and isinstance(files, dict) and "project_notes" in files
               and all(isinstance(value, (str, type(None))) for value in files.values()))
     if shaped and args.get("full"):
