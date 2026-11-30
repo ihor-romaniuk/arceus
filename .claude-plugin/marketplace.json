@@ -1,0 +1,8 @@
+{
+  "name": "arceus",
+  "description": "Claude Code tools that come with Arceus.",
+  "owner": { "name": "Arceus" },
+  "plugins": [
+    { "name": "coach", "source": "./coach", "description": "Lessons from a project's reviews and an audit of its agent rules." }
+  ]
+}
