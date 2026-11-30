@@ -34,6 +34,9 @@ RUNNER_PYTHON = "/opt/arceus-runner/venv/bin/python"  # setup.sh: RUNNER_OPT/ven
 MAX_LESSONS = 10
 WORKERS = 8
 HISTORY = "history"  # reviewed in a project's first run: never marked
+# The tasks columns SERVER_READ selects (schema.py: tasks), each with the types it may hold.
+TASK_COLUMNS = {"task_id": str, "state": str, "summary": str, "reason": (str, type(None)), "review_rounds": int,
+                "ci_attempts": int, "mr_urls": str, "updated_at": str}
 # What a repository is checked out with; anything else is read on demand with `git show HEAD:<path>`.
 RULE_FILES = ["**/CLAUDE.md", "**/AGENTS.md", ".claude/", "pyproject.toml", "**/eslint.config.*", "**/.eslintrc*",
               "**/ruff.toml", "**/.importlinter", ".gitlab-ci.yml", "Makefile"]
@@ -223,21 +226,22 @@ def well_formed(answer, args: dict) -> bool:
     if not isinstance(answer, dict):
         return False
     host, files = answer.get("code_host"), answer.get("files")
-    text = (str, type(None))
     shaped = (isinstance(host, dict) and isinstance(host.get("url"), str) and isinstance(host.get("group"), str)
-              and isinstance(host.get("projects"), list) and isinstance(host.get("exclude_repos"), list)
-              and isinstance(answer.get("bots"), list) and isinstance(answer.get("key"), str)
-              and isinstance(files, dict) and "project_notes" in files
-              and all(isinstance(value, text) for value in files.values()))
+              and names(host.get("projects")) and names(host.get("exclude_repos")) and names(answer.get("bots"))
+              and isinstance(answer.get("key"), str) and isinstance(files, dict) and "project_notes" in files
+              and all(isinstance(value, (str, type(None))) for value in files.values()))
     if shaped and args.get("full"):
-        shaped = (all(role in files for role in ("architect", "qa", "secops"))
-                  and isinstance(answer.get("agent_notes", 0), text) and isinstance(answer.get("clones"), list))
+        shaped = (all(role in files for role in ("architect", "qa", "secops")) and "agent_notes" in answer
+                  and isinstance(answer["agent_notes"], (str, type(None))) and names(answer.get("clones")))
     if shaped and args.get("since"):
         tasks = answer.get("tasks")
-        shaped = isinstance(tasks, list) and all(
-            isinstance(task, dict) and isinstance(task.get("task_id"), str) and isinstance(task.get("state"), str)
-            for task in tasks)
+        shaped = isinstance(tasks, list) and all(isinstance(task, dict) and set(task) == set(TASK_COLUMNS) and all(
+            isinstance(task[column], kinds) for column, kinds in TASK_COLUMNS.items()) for task in tasks)
     return shaped
+
+
+def names(value) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) and item for item in value)
 
 
 def read_server(address: str, since: str | None, full: bool) -> dict:
@@ -459,6 +463,9 @@ def cmd_record(args) -> int:
     wrong = [n for n, _, _ in decided if not (n.isdigit() and 1 <= int(n) <= len(lessons))]
     if wrong:
         sys.exit(f"coach: no lesson {', '.join(wrong)}; there are {len(lessons)}")
+    ids = [lesson["id"] for lesson in lessons]
+    if len(set(ids)) != len(ids):
+        sys.exit("coach: two lessons of this report share an id; render it again and ask again")
     given = [int(n) for n, _, _ in decided]
     twice = sorted({str(n) for n in given if given.count(n) > 1})
     if twice:
@@ -496,6 +503,10 @@ def cmd_mr(args) -> int:
     server = project_server(load_registry(), args.project)
     gitlab = GitLab(server["code_host"]["url"])
     repo = find_repo(scope(gitlab, server), args.repo)
+    opened = gitlab.paged(f"projects/{repo['id']}/merge_requests", source_branch=args.branch, state="opened")
+    if opened:  # a retry of the same run
+        print(opened[0]["web_url"])
+        return 0
     mr = gitlab.post(f"projects/{repo['id']}/merge_requests", {
         "source_branch": args.branch, "target_branch": repo["default_branch"],
         "title": args.title, "description": Path(args.description_file).read_text(encoding="utf-8"),

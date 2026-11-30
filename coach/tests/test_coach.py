@@ -67,7 +67,10 @@ class FakeGitLab:
     def post(self, path, body):
         self.posted.append(path)
         self.notes.setdefault(path, []).append(body)
-        return {"web_url": "https://gitlab.example/new"}
+        if path.endswith("/merge_requests"):
+            self.mrs.append({**mr(100 + len(self.mrs), "opened", body["source_branch"], pid=int(path.split("/")[1])),
+                             "web_url": f"https://gitlab.example/new/{len(self.posted)}"})
+        return {"web_url": f"https://gitlab.example/new/{len(self.posted)}"}
 
     def paged(self, path, **params):
         self.read.append((path, params))
@@ -76,7 +79,9 @@ class FakeGitLab:
         if path.startswith("groups/"):
             return self.repos
         if path.endswith("/merge_requests"):
-            return [m for m in self.mrs if path == f"projects/{m['project_id']}/merge_requests"]
+            return [m for m in self.mrs if path == f"projects/{m['project_id']}/merge_requests"
+                    and params.get("source_branch", m["source_branch"]) == m["source_branch"]
+                    and params.get("state", m["state"]) == m["state"]]
         iid = int(path.split("/merge_requests/")[1].split("/")[0])
         return (self.commits if path.endswith("/commits") else self.discussions).get(iid, [])
 
@@ -208,6 +213,9 @@ BASIC = {"code_host": SERVER["code_host"], "bots": ["agent"], "key": "GH", "file
     ({**BASIC, "files": {}}, {}),  # no project notes at all
     ({**BASIC, "tasks": None}, {"since": "2026-11-01"}),
     ({**BASIC, "tasks": [{"state": "failed"}]}, {"since": "2026-11-01"}),
+    ({**BASIC, "tasks": [{"task_id": "GH-1", "state": "failed"}]}, {"since": "2026-11-01"}),  # columns missing
+    ({**BASIC, "bots": [None]}, {}),
+    ({**BASIC, "code_host": {**BASIC["code_host"], "exclude_repos": [3]}}, {}),
     ({**BASIC, "agent_notes": None, "clones": []}, {"full": True}),  # the roles' instructions missing
 ])
 def test_a_server_that_answers_less_than_it_was_asked_is_unreachable(monkeypatch, answer, read):
@@ -218,7 +226,9 @@ def test_a_server_that_answers_less_than_it_was_asked_is_unreachable(monkeypatch
 
 def test_a_whole_answer_is_read():
     full = {**BASIC, "files": {"project_notes": "n", "architect": None, "qa": None, "secops": None},
-            "agent_notes": None, "clones": [], "tasks": [{"task_id": "GH-1", "state": "done"}]}
+            "agent_notes": None, "clones": [],
+            "tasks": [{"task_id": "GH-1", "state": "done", "summary": "s", "reason": None, "review_rounds": 0,
+                       "ci_attempts": 0, "mr_urls": "[]", "updated_at": "2026-11-02"}]}
     assert coach.well_formed(full, {"since": "2026-11-01", "full": True})
 
 
@@ -377,7 +387,10 @@ def test_two_lessons_with_one_id_are_refused_and_one_lesson_gets_one_decision(tm
     before = (coach.HOME / "registry.json").read_text()
     with pytest.raises(SystemExit, match="two decisions"):
         coach.main(["record", str(folder), "--take", "1", "--reject", "1=no"])
-    assert (coach.HOME / "registry.json").read_text() == before
+    shared = run_folder(tmp_path, collected(), [lesson(), lesson(title="again")])  # rendered before ids were checked
+    with pytest.raises(SystemExit, match="share an id"):
+        coach.main(["record", str(shared), "--take", "1", "--reject", "2=no"])
+    assert (coach.HOME / "registry.json").read_text() == before and not (shared / "recorded.json").exists()
 
 
 def test_the_token_goes_only_over_tls_and_never_follows_a_redirect(monkeypatch):
@@ -430,5 +443,7 @@ def test_a_merge_request_opens_in_the_repository_the_short_name_resolves_to(tmp_
     monkeypatch.setattr(coach, "GitLab", lambda url: gitlab)
     coach.save_json(coach.HOME / "registry.json", {"projects": {"acme": {"ssh": "u@vm"}}})
     (tmp_path / "d.md").write_text("why")
-    coach.main(["mr", "acme", "web", "--branch", "coach/1", "--title", "t", "--description-file", str(tmp_path / "d.md")])
+    command = ["mr", "acme", "web", "--branch", "coach/1", "--title", "t", "--description-file", str(tmp_path / "d.md")]
+    coach.main(command)
+    coach.main(command)  # a retry of the same run finds its merge request
     assert gitlab.posted == ["projects/9/merge_requests"]
