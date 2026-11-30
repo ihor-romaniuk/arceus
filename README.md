@@ -23,6 +23,7 @@ runner metrics, VM ──▶ Prometheus ┴──▶ Grafana
 - **Setup** (`setup/`). One idempotent script that prepares the VM; `--check` reports what is not done without changing anything. [setup/README.md](setup/README.md) is the operator's guide.
 - **Observability** (`observability/`). Grafana with Prometheus and Loki on the VM.
 - **Console** (`console/`, `runner/src/arceus_runner/console`). One web address with a sign-in and roles, instead of SSH tunnels: [docs/console.md](docs/console.md).
+- **Coach** (`coach/`). A Claude Code plugin for whoever runs the projects: lessons from their merge requests and an audit of the agent's rules, turned into merge requests a person picks: [docs/coach.md](docs/coach.md).
 
 Tickets do not say which repository to change. The session starts in a workspace folder with every repository of the project's group; the agent works out which ones the ticket needs, and merge requests are opened only where it changed something.
 

@@ -1,0 +1,6 @@
+{
+  "name": "coach",
+  "version": "0.1.0",
+  "description": "Learns from a project's merge requests and audits its agent rules on the repositories and the Arceus server; proposes lessons and opens the merge requests a person takes.",
+  "author": { "name": "Arceus" }
+}
