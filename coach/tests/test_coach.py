@@ -215,6 +215,7 @@ BASIC = {"code_host": SERVER["code_host"], "bots": ["agent"], "key": "GH", "file
     ({**BASIC, "tasks": [{"state": "failed"}]}, {"since": "2026-11-01"}),
     ({**BASIC, "tasks": [{"task_id": "GH-1", "state": "failed"}]}, {"since": "2026-11-01"}),  # columns missing
     ({**BASIC, "bots": [None]}, {}),
+    ({**BASIC, "code_host": {**BASIC["code_host"], "include_subgroups": "false"}}, {}),
     ({**BASIC, "code_host": {**BASIC["code_host"], "exclude_repos": [3]}}, {}),
     ({**BASIC, "agent_notes": None, "clones": []}, {"full": True}),  # the roles' instructions missing
 ])
