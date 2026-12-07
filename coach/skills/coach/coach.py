@@ -34,6 +34,8 @@ HOME = Path(os.environ.get("COACH_HOME", Path.home() / ".config" / "coach"))
 CACHE = Path(os.environ.get("COACH_CACHE", Path.home() / ".cache" / "coach"))
 RUNNER_PYTHON = "/opt/arceus-runner/venv/bin/python"  # setup.sh: RUNNER_OPT/venv
 MAX_LESSONS = 10
+ENFORCE = ("lint", "test", "review", "runner", "instruction")  # SKILL.md's order: cheapest first
+CHECKS = ("lint", "test", "runner")  # of those, the ones a check holds rather than a sentence
 MAX_WATCHED = 20  # topics seen in one merge request, which nobody is asked about
 WATCH_DAYS = 180  # a watched topic whose last merge request finished longer before the run is forgotten
 WORKERS = 8
@@ -48,13 +50,9 @@ RULE_FILES = ["**/CLAUDE.md", "**/AGENTS.md", ".claude/", "pyproject.toml", "**/
               "**/ruff.toml", "**/.importlinter", ".gitlab-ci.yml", "Makefile"]
 
 # Run on the server with the runner's interpreter. The agent-notes markers are setup.sh's NOTES_BEGIN and NOTES_END.
-# The clones are found as the runner's Cleanup._repos finds them: a folder with a .git folder or file, up to four
-# folders below the workspace (a group's subgroups nest them); never the workspace itself, which the runner makes a
-# git repository of its own, a dot-folder such as .arceus (reviews, run folders) or a symlink, which os.walk does not
-# follow. A task's question is the last one the runner put to a person for it (questions.py), and only a task that
-# failed or waits has one here: a finished task's is from a past round. Its words are cut to 4000 characters once the
-# JSON is read, never the JSON itself, which would lose the flags after them; a question that does not read is none,
-# so one bad row never makes the server unreadable.
+# The clones are found as the runner's Cleanup._repos finds them: never the workspace itself, a dot-folder or a symlink.
+# A question is read only for a task that failed or waits, its words cut once the JSON is read so the flags after
+# them stay; one that does not read is none, so one bad row never makes the server unreadable.
 SERVER_READ = r'''
 import json, os, re, sqlite3, sys
 from pathlib import Path
@@ -79,21 +77,19 @@ if args["full"]:
     found = re.search(r"<!-- arceus:agent-notes:begin -->\n?(.*?)<!-- arceus:agent-notes:end -->", claude, re.S)
     out["agent_notes"] = found.group(1) if found else None
     ws, out["clones"] = cfg.paths.workspace, []
-    for root, dirs, _ in os.walk(ws):
+    for root, dirs, files in os.walk(ws):
         rel = Path(root).relative_to(ws)
-        if rel.parts and os.path.exists(os.path.join(root, ".git")):
+        if rel.parts and (".git" in dirs or ".git" in files):
             out["clones"].append(rel.as_posix())
             dirs[:] = []
         else:
             dirs[:] = [d for d in dirs if not d.startswith(".")] if len(rel.parts) < 4 else []
     out["clones"].sort()
 def question(task):
-    if task["state"] not in ("failed", "needs_input"):
-        return None
     try:
-        q = json.loads(task["question"] or "null")
+        q = json.loads(task["question"] or "null") if task["state"] in ("failed", "needs_input") else None
     except ValueError:
-        return None
+        q = None
     if not isinstance(q, dict):
         return None
     text, options = q.get("text"), q.get("options")
@@ -144,10 +140,9 @@ def project_of(registry: dict, name: str) -> dict:
 @cache
 def token() -> str:
     """GITLAB_TOKEN, else the Keychain item coach-gitlab where there is a Keychain (macOS's security); blank is
-    missing. Every run reads the code host with it, the audit too: the project's repositories are listed there, as
-    the runner lists them, not taken from the server's clones."""
-    if os.environ.get("GITLAB_TOKEN", "").strip():
-        return os.environ["GITLAB_TOKEN"].strip()
+    missing. The audit needs it too: the project's repositories are listed on the code host."""
+    if env := os.environ.get("GITLAB_TOKEN", "").strip():
+        return env
     why = "every run reads the code host with it, the audit too, which lists the project's repositories there"
     try:
         found = subprocess.run(["security", "find-generic-password", "-s", "coach-gitlab", "-w"],
@@ -290,34 +285,34 @@ def read_server(address: str, since: str | None, full: bool) -> dict:
     return ssh(address, SERVER_READ, {"since": since, "full": full})
 
 
-def address_of(name: str, project: dict) -> tuple[str, str]:
-    """A project's SSH address as the registry gives it, and what is wrong with it ("" when nothing). ssh takes the
-    address whole as its destination and reads a port only in ssh://user@host:port; user@host:port would be port 22
-    of a host named host:port."""
+def address_problem(name: str, project: dict) -> str:
+    """What is wrong with a project's SSH address as the registry gives it, "" when nothing. ssh takes the address
+    whole as its destination and reads a port only in ssh://user@host:port; user@host:port would be port 22 of a host
+    named host:port."""
     address, registry = project.get("ssh"), HOME / "registry.json"
     if not isinstance(address, str) or not address:
-        return "", f"no ssh address for the project {name!r} in {registry}"
+        return f"no ssh address for the project {name!r} in {registry}"
     if re.fullmatch(r"(?:[^@:/]+@)?[^@:/]+:\d+", address):  # one colon: never an IPv6 literal
-        return address, (f"{address!r} of {name!r} in {registry}: ssh takes no port after a colon; "
-                         f"write 'ssh://{address}' or a Host alias from ~/.ssh/config")
-    return address, ""
+        return (f"{address!r} of {name!r} in {registry}: ssh takes no port after a colon; "
+                f"write 'ssh://{address}' or a Host alias from ~/.ssh/config")
+    return ""
 
 
 def project_server(registry: dict, name: str, since: str | None = None, full: bool = False) -> dict:
     """The project's own server, which coach cannot work without."""
-    address, wrong = address_of(name, project_of(registry, name))
-    if wrong:
+    project = project_of(registry, name)
+    if wrong := address_problem(name, project):
         sys.exit(f"coach: {wrong}")
-    server = read_server(address, since, full)
+    server = read_server(project["ssh"], since, full)
     if "unreachable" in server:
-        sys.exit(f"coach: {address} cannot be read: {server['unreachable']}")
+        sys.exit(f"coach: {project['ssh']} cannot be read: {server['unreachable']}")
     return server
 
 
 def other_server(name: str, project: dict) -> dict:
     """Another project's server, which a run goes on without: one that cannot be read is recorded as such."""
-    address, wrong = address_of(name, project)
-    return {"unreachable": wrong} if wrong else read_server(address, None, False)
+    wrong = address_problem(name, project)
+    return {"unreachable": wrong} if wrong else read_server(project["ssh"], None, False)
 
 
 
@@ -441,9 +436,8 @@ def cmd_collect(args) -> int:
 
 
 def kept_item(mr: dict, note_id: int | None) -> dict:
-    """A merge request a lesson cites, as the registry keeps it: its link, when it finished and what the report
-    quotes of it (the note's words with who wrote them when, else the merge request's title), so a later run shows
-    it without the code host."""
+    """A cited merge request as the registry keeps it, so a later run shows it without the code host: its link, when
+    it finished, and the note's words with who wrote them when, else its title."""
     item = {"mr": mr["ref"], "url": mr["url"], "finished": mr["finished"], "quote": mr["title"]}
     note = next((n for thread in mr["threads"] for n in thread if n["id"] == note_id), None)
     if note:
@@ -458,9 +452,8 @@ def kept_evidence(entry: dict) -> list[dict]:
 
 
 def evidence_to_keep(data: dict, lesson: dict, entry: dict) -> list[dict]:
-    """The merge requests a lesson cites in this run with those its registry entry kept from earlier runs: one item
-    per merge request and note, this run's over an earlier one, in the order they finished (those an older registry
-    kept, which have no date, first). A bare ref an older registry kept goes once the merge request is kept whole."""
+    """The merge requests a lesson cites in this run with those `entry` kept, one per merge request and note (this
+    run's over an earlier one), in the order they finished; a bare ref goes once its merge request is kept whole."""
     collected = {mr["ref"]: mr for mr in data["mrs"]}
     now = [kept_item(collected[item["mr"]], item.get("note")) for item in lesson["evidence"] if "mr" in item]
     items = {(item["mr"], item.get("note")): item for item in kept_evidence(entry) + now}
@@ -474,29 +467,46 @@ def forgotten(entry: dict, collected_at: str) -> bool:
     run collected at `collected_at`, by the run's time, not this machine's. An entry a person decided on stays."""
     if entry.get("decision") != "watching":
         return False
-    last = max((moment(item["finished"]) for item in kept_evidence(entry) if item.get("finished")), default=None)
-    return last is not None and moment(collected_at) - last > dt.timedelta(days=WATCH_DAYS)
+    run = moment(collected_at)
+    last = max((moment(item["finished"]) for item in kept_evidence(entry) if item.get("finished")), default=run)
+    return run - last > dt.timedelta(days=WATCH_DAYS)
+
+
+def note_ids(data: dict) -> dict[str, set[int]]:
+    """The ids of the notes of each merge request this run collected, by its ref."""
+    return {mr["ref"]: {note["id"] for thread in mr["threads"] for note in thread} for mr in data["mrs"]}
+
+
+def was_collected(notes: dict[str, set[int]], item: dict) -> bool:
+    """Whether a cited merge request, and its note when the item names one, is among `notes`."""
+    return item["mr"] in notes and ("note" not in item or item["note"] in notes[item["mr"]])
+
+
+def decided_on(entry: dict) -> str:
+    """When a person decided on a registry entry: its time, else its day."""
+    return entry.get("decided") or entry["at"]
+
+
+def taken_before(lesson: dict, entry: dict) -> bool:
+    """Whether a review lesson back is one taken before, so the sentence it became did not hold it. An audit lesson
+    back is a change not merged or undone, which a check would not mend."""
+    return lesson.get("kind") == "review" and entry.get("decision") == "taken"
 
 
 def check(data: dict, lessons: list[dict]) -> list[str]:
     """What is wrong with the model's lessons, judged against what was collected."""
     errors = [f"{len(lessons)} lessons, at most {MAX_LESSONS}"] if len(lessons) > MAX_LESSONS else []
-    notes = {(mr["ref"], note["id"]) for mr in data["mrs"] for thread in mr["threads"] for note in thread}
-    refs = {mr["ref"] for mr in data["mrs"]}
+    notes = note_ids(data)
     tasks = {task["task_id"]: task for task in data["server"].get("tasks", [])}
     finished_on = {mr["ref"]: mr["finished"] for mr in data["mrs"]}
-    rejected = {lesson["id"]: lesson.get("decided") or lesson["at"]
-                for lesson in data["earlier_lessons"] if lesson["decision"] == "rejected"}
-    taken = {lesson["id"]: lesson for lesson in data["earlier_lessons"] if lesson["decision"] == "taken"}
-    kept = {lesson["id"]: {item["mr"] for item in kept_evidence(lesson)} for lesson in data["earlier_lessons"]}
+    earlier = {entry["id"]: entry for entry in data["earlier_lessons"]}
 
     def newer(cited: set[str], than: str) -> bool:
         return any(moment(finished_on[ref]) > moment(than) for ref in cited if ref in finished_on)
 
     ids = [lesson.get("id") for lesson in lessons]
     errors += [f"two lessons share the id {i}" for i in sorted({i for i in ids if i and ids.count(i) > 1})]
-    allowed = {"kind": ("review", "audit"), "level": ("project", "arceus"),
-               "enforce": ("lint", "test", "review", "runner", "instruction")}  # SKILL.md's order: cheapest first
+    allowed = {"kind": ("review", "audit"), "level": ("project", "arceus"), "enforce": ENFORCE}
     for i, lesson in enumerate(lessons, 1):
         where = f"lesson {i} ({lesson.get('id', '?')})"
         for field in ("id", "kind", "level", "title", "what", "target", "change", "evidence"):
@@ -504,12 +514,12 @@ def check(data: dict, lessons: list[dict]) -> list[str]:
                 errors.append(f"{where}: no {field}")
             elif field in allowed and lesson[field] not in allowed[field]:
                 errors.append(f"{where}: {field} is one of {', '.join(allowed[field])}")
-        if "enforce" in lesson and lesson["enforce"] not in allowed["enforce"]:  # optional: an audit may have none
-            errors.append(f"{where}: enforce is one of {', '.join(allowed['enforce'])}")
+        if "enforce" in lesson and lesson["enforce"] not in ENFORCE:  # optional: an audit may have none
+            errors.append(f"{where}: enforce is one of {', '.join(ENFORCE)}")
         cited, failed = set(), False
         for item in lesson.get("evidence") or []:
             if "mr" in item:
-                if item["mr"] not in refs or ("note" in item and (item["mr"], item["note"]) not in notes):
+                if not was_collected(notes, item):
                     errors.append(f"{where}: {item} was not collected")
                 cited.add(item["mr"])
             elif "task" in item:
@@ -519,22 +529,20 @@ def check(data: dict, lessons: list[dict]) -> list[str]:
                 failed |= bool(task and task["state"] == "failed")
             elif not exists(data, item.get("file", "")):
                 errors.append(f"{where}: {item} names nothing that was read")
-        # The merge requests earlier runs kept for the same id count toward the two, beside one of this run: a topic
-        # that did not come back in this run is no lesson of it. Those are the registry's, never the model's to cite.
-        seen = cited | kept.get(lesson.get("id"), set())
+        # Merge requests earlier runs kept for its id count toward the two beside one of this run: a topic that did
+        # not come back in this run is no lesson of it.
+        entry = earlier.get(lesson.get("id"), {})
+        seen = cited | {item["mr"] for item in kept_evidence(entry)}
         if lesson.get("kind") == "review" and not failed and not (cited and len(seen) >= 2):
             errors.append(f"{where}: a review lesson needs two merge requests, at least one of this run, or a task "
                           "that failed; the ones earlier_lessons keeps for its id count toward the two")
-        if lesson.get("id") in rejected and not newer(cited, rejected[lesson["id"]]):
-            errors.append(f"{where}: rejected on {rejected[lesson['id']]}; it comes back only with a newer merge request")
-        # A review lesson taken before is back only with a merge request newer than that: the sentence it became did
-        # not hold, so only a check holds it now. An audit lesson back means its change was not merged or was undone,
-        # which a check would not mend.
-        before = taken.get(lesson.get("id")) if lesson.get("kind") == "review" else None
-        if before and not newer(cited, before.get("decided") or before["at"]):
-            errors.append(f"{where}: taken on {before['at']}; it comes back only with a newer merge request")
-        elif before and lesson.get("enforce") not in ("lint", "test", "runner"):
-            errors.append(f"{where}: taken on {before['at']} and came back, so a sentence did not hold it; "
+        if entry.get("decision") == "rejected" and not newer(cited, decided_on(entry)):
+            errors.append(f"{where}: rejected on {decided_on(entry)}; it comes back only with a newer merge request")
+        back = taken_before(lesson, entry)  # then back only with a newer merge request, and held only by a check
+        if back and not newer(cited, decided_on(entry)):
+            errors.append(f"{where}: taken on {entry['at']}; it comes back only with a newer merge request")
+        elif back and lesson.get("enforce") not in CHECKS:
+            errors.append(f"{where}: taken on {entry['at']} and came back, so a sentence did not hold it; "
                           "enforce is lint, test or runner")
     return errors
 
@@ -544,7 +552,7 @@ def check_watch(data: dict, lessons: list[dict], topics: list[dict]) -> list[str
     no lesson. A topic is a lesson once a person decided on its id, or once its merge request and those earlier_lessons
     keeps for its id make two; it is never both in one run."""
     errors = [f"{len(topics)} topics to watch, at most {MAX_WATCHED}"] if len(topics) > MAX_WATCHED else []
-    notes = {mr["ref"]: {note["id"] for thread in mr["threads"] for note in thread} for mr in data["mrs"]}
+    notes = note_ids(data)
     earlier = {entry["id"]: entry for entry in data["earlier_lessons"]}
     lesson_ids = {lesson.get("id") for lesson in lessons}
     ids = [topic.get("id") for topic in topics]
@@ -557,20 +565,20 @@ def check_watch(data: dict, lessons: list[dict], topics: list[dict]) -> list[str
             if not (isinstance(item, dict) and "mr" in item and set(item) <= {"mr", "note"}):
                 errors.append(f"{where}: {item} is not a merge request; a topic cites only merge requests")
                 continue
-            if item["mr"] not in notes or ("note" in item and item["note"] not in notes[item["mr"]]):
+            if not was_collected(notes, item):
                 errors.append(f"{where}: {item} was not collected")
             cited.add(item["mr"])
         if len(cited) > 1:
             errors.append(f"{where}: cites {len(cited)} merge requests; a topic is seen in one, two make a lesson")
-        entry = earlier.get(topic.get("id"))
-        before = {item["mr"] for item in kept_evidence(entry)} if entry else set()
+        entry = earlier.get(topic.get("id"), {})
+        back = {item["mr"] for item in kept_evidence(entry)} - cited
         if topic.get("id") and topic["id"] in lesson_ids:
             errors.append(f"{where}: a lesson of this run has the same id; a topic is a lesson or watched, not both")
         elif entry and entry["decision"] != "watching":
             errors.append(f"{where}: {entry['decision']} on {entry['at']}, so it is a lesson: write it in "
                           "lessons.json, where the merge requests earlier_lessons keeps for its id count toward two")
-        elif len(cited) == 1 and len(cited | before) >= 2:
-            errors.append(f"{where}: came back; with {', '.join(sorted(before - cited))}, which earlier_lessons keeps "
+        elif len(cited) == 1 and back:
+            errors.append(f"{where}: came back; with {', '.join(sorted(back))}, which earlier_lessons keeps "
                           "for its id, it has two merge requests: write it in lessons.json")
     return errors
 
@@ -622,14 +630,28 @@ def cmd_render(args) -> int:
     return 0
 
 
+def registry_entry(data: dict, item: dict, entry: dict, decision: str, today: str, decided: str | None = None,
+                   reason: str = "") -> dict:
+    """A lesson or a watched topic as the registry keeps it, with the merge requests `entry` kept for its id."""
+    return {"id": item["id"], "title": item["title"], "level": item.get("level"), "at": today, "decided": decided,
+            "run": data["collected_at"], "decision": decision, "reason": reason,
+            "evidence": evidence_to_keep(data, item, entry)}
+
+
+def stands(entry: dict, decision: str, run: str) -> bool:
+    """Whether a registry entry outranks this run's `decision`: a person's decision over a watch, then the later run."""
+    return bool(entry) and (entry["decision"] != "watching", entry.get("run", "")) > (decision != "watching", run)
+
+
 def cmd_record(args) -> int:
     folder = Path(args.dir)
     data = load_json(folder / "input.json")
     if not (folder / "checked.json").exists() or load_json(folder / "lessons.json") != load_json(folder / "checked.json"):
         sys.exit("coach: lessons.json changed after the report; render it again and ask again")
-    if load_optional(folder / "watch.json") != load_optional(folder / "checked-watch.json"):
+    topics = load_optional(folder / "checked-watch.json")
+    if load_optional(folder / "watch.json") != topics:
         sys.exit("coach: watch.json changed after the report; render it again and ask again")
-    lessons, topics = load_json(folder / "checked.json"), load_optional(folder / "checked-watch.json")
+    lessons = load_json(folder / "checked.json")
     name, today = data["project"], dt.date.today().isoformat()
     decided = [(n, "taken", "") for n in args.take] + [(n, "later", "") for n in args.later]
     decided += [(n.partition("=")[0], "rejected", n.partition("=")[2].strip()) for n in args.reject]
@@ -650,26 +672,19 @@ def cmd_record(args) -> int:
     for number, decision, reason in decided:
         lesson = lessons[int(number) - 1]
         entry = kept.get(lesson["id"], {})
-        if entry.get("decision") != "watching" and entry.get("run", "") > data["collected_at"]:
+        if stands(entry, decision, data["collected_at"]):
             superseded.append(number)  # a later run's decision on the same lesson stands; watching it is none
             continue
         applied.append({"number": int(number), "id": lesson["id"], "decision": decision})
-        kept[lesson["id"]] = {"id": lesson["id"], "title": lesson["title"], "level": lesson["level"], "at": today,
-                              "decided": decided_at,
-                              "run": data["collected_at"], "decision": decision, "reason": reason,
-                              "evidence": evidence_to_keep(data, lesson, entry)}
-    # A watched topic is kept without asking anyone, with the merge requests an earlier run watched it in. It never
-    # replaces a person's decision on its id or a later run's entry: the registry may hold either only since this run
-    # read it.
+        kept[lesson["id"]] = registry_entry(data, lesson, entry, decision, today, decided=decided_at, reason=reason)
+    # A watched topic is kept without asking anyone. A decision on its id or a later run's entry stands: the registry
+    # may hold either only since this run read it.
     watching = []
     for topic in topics:
         entry = kept.get(topic["id"], {})
-        if entry.get("decision", "watching") != "watching" or entry.get("run", "") > data["collected_at"]:
-            continue
-        watching.append(topic["id"])
-        kept[topic["id"]] = {"id": topic["id"], "title": topic["title"], "level": None, "at": today, "decided": None,
-                             "run": data["collected_at"], "decision": "watching", "reason": "",
-                             "evidence": evidence_to_keep(data, topic, entry)}
+        if not stands(entry, "watching", data["collected_at"]):
+            watching.append(topic["id"])
+            kept[topic["id"]] = registry_entry(data, topic, entry, "watching", today)
     dropped = sorted(i for i, entry in kept.items() if forgotten(entry, data["collected_at"]))
     for i in dropped:
         del kept[i]
@@ -781,25 +796,29 @@ def esc(text) -> str:
     return html.escape(str(text))
 
 
+def blockquote(words: str, cite: str) -> str:
+    """Words quoted, then `cite`, which is HTML already."""
+    return f"<blockquote>{esc(words)}<cite>{cite}</cite></blockquote>"
+
+
 def quote_html(item: dict, otherwise: str) -> str:
     """A merge request as kept_item keeps it, quoted: its words, then its link and who wrote them when, or
     `otherwise` for a merge request cited whole. An item an older registry kept is only its ref."""
     link = f'<a href="{esc(item["url"])}">{esc(item["mr"])}</a>' if item.get("url") else esc(item["mr"])
     who = f"{item['author']} · {item['at'][:10]}" if "note" in item else otherwise
-    return f'<blockquote>{esc(item.get("quote", ""))}<cite>{link}{" · " * bool(who)}{esc(who)}</cite></blockquote>'
+    return blockquote(item.get("quote", ""), f'{link}{" · " * bool(who)}{esc(who)}')
 
 
 def evidence_html(data: dict, item: dict) -> str:
     if "mr" not in item:
-        return f'<blockquote>{esc(item.get("quote", ""))}<cite>{esc(item.get("task") or item.get("file"))}</cite></blockquote>'
+        return blockquote(item.get("quote", ""), esc(item.get("task") or item.get("file")))
     mr = next(mr for mr in data["mrs"] if mr["ref"] == item["mr"])
     return quote_html(kept_item(mr, item.get("note")), mr["state"])
 
 
-def strip_html(data: dict, evidence: list[dict], earlier: list[dict]) -> str:
+def strip_html(data: dict, cited: set[str], earlier: list[dict]) -> str:
     """Where the lesson's merge requests fell in time, those earlier runs kept for it too (an older registry kept
     them without a date), when there are two or more."""
-    cited = {item.get("mr") for item in evidence}
     finished = {item["mr"]: item["finished"] for item in earlier if item.get("finished")}
     finished |= {mr["ref"]: mr["finished"] for mr in data["mrs"] if mr["ref"] in cited}
     dates = sorted(dt.date.fromisoformat(when[:10]) for when in finished.values())
@@ -819,8 +838,7 @@ def diff_html(change: str) -> str:
 
 def checked_against(data: dict) -> str:
     """Against how many other projects an `arceus` lesson was checked, counted from what this run read of their
-    servers rather than said by the model. A run without the audit reads none, and a registry of one project has
-    none to read; the lesson keeps its level either way, only the note says it was checked against nothing."""
+    servers rather than said by the model; checked against none, the lesson keeps its level and the note says so."""
     if not data["audit"]:
         return "Запуск без аудита: другие проекты не читались, урок ни с чем не сверен."
     if not data["others"]:
@@ -838,7 +856,7 @@ def watched_html(data: dict, topics: list[dict]) -> str:
     return f'<div class="label">Наблюдаем</div><ul>{items}</ul>' if topics else ""
 
 
-def report(data: dict, lessons: list[dict], topics: list[dict] | None = None) -> str:
+def report(data: dict, lessons: list[dict], topics: list[dict] | tuple = ()) -> str:
     servers = [(data["project"], data["server"]), *data["others"].items()]
     tiles = [("MR разобрано", len(data["mrs"])),
              ("Уроки для проекта", sum(lesson["level"] == "project" for lesson in lessons)),
@@ -851,28 +869,27 @@ def report(data: dict, lessons: list[dict], topics: list[dict] | None = None) ->
              '<div class="servers">' + "".join(
                  f'<div class="server"><b>{esc(name)}</b> <span class="tag {"bad" if "unreachable" in s else "good"}">'
                  f'{"недоступен" if "unreachable" in s else "прочитан"}</span></div>' for name, s in servers) + "</div>"]
-    earlier = {lesson["id"]: lesson for lesson in data["earlier_lessons"] if lesson["decision"] == "rejected"}
-    taken = {lesson["id"]: lesson["at"] for lesson in data["earlier_lessons"] if lesson["decision"] == "taken"}
-    kept = {lesson["id"]: kept_evidence(lesson) for lesson in data["earlier_lessons"]}
+    earlier = {entry["id"]: entry for entry in data["earlier_lessons"]}
     for i, lesson in enumerate(lessons, 1):
+        entry = earlier.get(lesson["id"], {})
         cited = {item["mr"] for item in lesson["evidence"] if "mr" in item}
-        before = [item for item in kept.get(lesson["id"], []) if item["mr"] not in cited]  # this run may not read them
-        rejected = earlier.get(lesson["id"])
-        back = taken.get(lesson["id"]) if lesson["kind"] == "review" else None  # check() holds it by a check
+        before = [item for item in kept_evidence(entry) if item["mr"] not in cited]  # this run may not read them
+        rejected = entry.get("decision") == "rejected"
+        back = taken_before(lesson, entry)  # check() holds it by a check
         tags = f'<span class="tag {lesson["level"]}">{LEVEL[lesson["level"]]}</span>'
         tags += '<span class="tag warn">аудит</span>' * (lesson["kind"] == "audit")
-        tags += '<span class="tag bad">отклонён ранее</span>' * bool(rejected)
-        tags += '<span class="tag warn">принят ранее</span>' * bool(back)
-        notes = [f'Отклонён {rejected["at"]}: {rejected["reason"] or "без причины"}. Повторился после этого.'] \
+        tags += '<span class="tag bad">отклонён ранее</span>' * rejected
+        tags += '<span class="tag warn">принят ранее</span>' * back
+        notes = [f'Отклонён {entry["at"]}: {entry["reason"] or "без причины"}. Повторился после этого.'] \
             if rejected else []
         if back:
-            notes.append(f"Принят {back}, но повторился: текст правила не удержал, держим проверкой.")
+            notes.append(f"Принят {entry['at']}, но повторился: текст правила не удержал, держим проверкой.")
         if lesson["level"] == "arceus":
             notes.append(checked_against(data))
         enforce = f' · {esc(lesson["enforce"])}' if lesson.get("enforce") else ""
         parts += [f'<article class="lesson"><div class="head"><span class="muted">#{i}</span>'
                   f'<h3>{esc(lesson["title"])}</h3>{tags}</div><p>{esc(lesson["what"])}</p>',
-                  strip_html(data, lesson["evidence"], before),
+                  strip_html(data, cited, before),
                   '<div class="label">Доказательства</div>' + "".join(evidence_html(data, e) for e in lesson["evidence"]),
                   ('<div class="label">Раньше</div>' + "".join(quote_html(item, item.get("finished", "")[:10])
                                                               for item in before)) * bool(before),
@@ -880,7 +897,7 @@ def report(data: dict, lessons: list[dict], topics: list[dict] | None = None) ->
                   diff_html(lesson["change"]),
                   "".join(f'<p class="note">{esc(note)}</p>' for note in notes + lesson.get("notes", [])),
                   "</article>"]
-    parts.append(watched_html(data, topics or []))
+    parts.append(watched_html(data, topics))
     return (f'<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" '
             f'content="width=device-width, initial-scale=1"><title>Coach · {esc(data["project"])}</title>'
             f'<style>{CSS}</style></head><body><main>{"".join(parts)}</main></body></html>')

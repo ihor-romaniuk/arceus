@@ -422,6 +422,22 @@ def run_folder(tmp_path, data, lessons, rendered=True):
     return tmp_path / "run"
 
 
+def later_run(tmp_path, body: str, lessons: list[dict]) -> tuple[Path, dict]:
+    """A run a week later with the registry's lessons as earlier ones; its one new merge request is !3, note 30 body."""
+    data = collected(collected_at="2026-12-07T10:00:00+00:00", earlier_lessons=coach.load_registry()["lessons"]["acme"],
+                     mrs=[{"ref": "acme/app!3", "project_id": 7, "iid": 3, "url": "u3", "title": "t", "state": "merged",
+                           "finished": "2026-12-04T10:00:00Z",
+                           "threads": [[{"id": 30, "author": "qa", "at": "2026-12-03T10:00:00Z", "body": body}]]}])
+    coach.save_json(tmp_path / "second" / "input.json", data)
+    coach.save_json(tmp_path / "second" / "lessons.json", lessons)
+    return tmp_path / "second", data
+
+
+def seed_lessons(*entries: dict) -> None:
+    """acme's lessons in the registry, as earlier runs recorded them."""
+    coach.save_json(coach.HOME / "registry.json", {**coach.load_registry(), "lessons": {"acme": list(entries)}})
+
+
 def test_render_writes_the_report_and_the_questions(tmp_path):
     folder = run_folder(tmp_path, collected(), [lesson(change="  ctx\n+ <b>add</b>")], rendered=False)
     coach.main(["render", str(folder)])
@@ -564,13 +580,7 @@ THIN = ("lesson 1 (waits): a review lesson needs two merge requests, at least on
 def test_two_runs_of_one_lesson_keep_the_merge_requests_of_both_and_the_newer_decision(tmp_path):
     first = run_folder(tmp_path, collected(), [lesson()])  # !1 with its note, !2 whole
     coach.main(["record", str(first), "--later", "1"])
-    second = tmp_path / "second"  # a later run: !1 and !2 were reviewed, only !3 is new, and it is seen once
-    data = collected(collected_at="2026-12-07T10:00:00+00:00", earlier_lessons=coach.load_registry()["lessons"]["acme"],
-                     mrs=[{"ref": "acme/app!3", "project_id": 7, "iid": 3, "url": "u3", "title": "t", "state": "merged",
-                           "finished": "2026-12-04T10:00:00Z",
-                           "threads": [[{"id": 30, "author": "qa", "at": "2026-12-03T10:00:00Z", "body": "x" * 700}]]}])
-    coach.save_json(second / "input.json", data)
-    coach.save_json(second / "lessons.json", [lesson(evidence=[{"mr": "acme/app!3", "note": 30}])])
+    second, _ = later_run(tmp_path, "x" * 700, [lesson(evidence=[{"mr": "acme/app!3", "note": 30}])])  # seen once
     coach.main(["render", str(second)])  # passes the threshold with the two merge requests run 1 kept
     assert '<a href="u1">acme/app!1</a> · lead · 2026-11-20' in (second / "report.html").read_text()
     coach.main(["record", str(second), "--take", "1"])
@@ -617,7 +627,7 @@ def test_an_older_registrys_refs_count_show_as_refs_and_record_keeps_them_beside
     assert '<div class="label">Раньше</div><blockquote><cite>acme/app!0</cite></blockquote>' in page
     assert 'class="strip"' not in page  # the old one has no date: one date is no strip
     folder = run_folder(tmp_path, data, [thin])
-    coach.save_json(coach.HOME / "registry.json", {**coach.load_registry(), "lessons": {"acme": [old]}})
+    seed_lessons(old)
     coach.main(["record", str(folder), "--take", "1"])
     assert coach.load_registry()["lessons"]["acme"][0]["evidence"] == [
         {"mr": "acme/app!0"}, {"mr": "acme/app!3", "url": "u3", "finished": "2026-11-13", "quote": "t"}]
@@ -627,7 +637,7 @@ def test_a_bare_ref_an_older_registry_kept_goes_once_its_merge_request_is_kept_w
     old = {**TAKEN, "decision": "later", "evidence": ["acme/app!1", "acme/app!0"]}
     data = collected(earlier_lessons=[old])
     folder = run_folder(tmp_path, data, [lesson()])  # cites !1 with its note 10, and !2
-    coach.save_json(coach.HOME / "registry.json", {**coach.load_registry(), "lessons": {"acme": [old]}})
+    seed_lessons(old)
     coach.main(["record", str(folder), "--later", "1"])
     kept = coach.load_registry()["lessons"]["acme"][0]["evidence"]
     assert [(item["mr"], item.get("note")) for item in kept] == [
@@ -669,15 +679,9 @@ def test_a_topic_seen_in_one_merge_request_is_watched_and_one_more_in_a_later_ru
                                     "author": "lead", "at": "2026-11-20T10:00:00Z"}]
     assert coach.load_json(first / "recorded.json") == {"applied": [], "superseded": [], "watching": ["keys"]}
 
-    second = tmp_path / "second"  # a later run: only !3 is new, and the topic is in it
-    data = collected(collected_at="2026-12-07T10:00:00+00:00", earlier_lessons=coach.load_registry()["lessons"]["acme"],
-                     mrs=[{"ref": "acme/app!3", "project_id": 7, "iid": 3, "url": "u3", "title": "t", "state": "merged",
-                           "finished": "2026-12-04T10:00:00Z",
-                           "threads": [[{"id": 30, "author": "qa", "at": "2026-12-03T10:00:00Z", "body": "again"}]]}])
     keys = lesson(id="keys", title="Ticket keys in code", evidence=[{"mr": "acme/app!3", "note": 30}])
+    second, data = later_run(tmp_path, "again", [keys])  # the topic is in !3, the one new merge request
     assert coach.check(data, [keys]) == []  # its one merge request of this run and the one run 1 watched make two
-    coach.save_json(second / "input.json", data)
-    coach.save_json(second / "lessons.json", [keys])
     coach.main(["render", str(second)])
     assert ('<div class="label">Раньше</div><blockquote>b<cite><a href="u1">acme/app!1</a> · lead · 2026-11-20'
             in (second / "report.html").read_text())
@@ -768,8 +772,7 @@ def test_a_watched_topic_never_replaces_a_decision_or_a_later_runs_entry_and_a_d
     later = "2026-12-07T10:00:00+00:00"
     decided = {**TAKEN, "id": "keys", "decision": "later", "run": "2026-11-29T10:00:00+00:00"}
     naming = {**WATCHED, "id": "naming", "run": later}
-    coach.save_json(coach.HOME / "registry.json", {**coach.load_registry(), "lessons": {"acme": [
-        decided, naming, {**WATCHED, "id": "waits", "run": later}]}})
+    seed_lessons(decided, naming, {**WATCHED, "id": "waits", "run": later})
     coach.main(["record", str(folder), "--take", "1"])
     kept = {entry["id"]: entry for entry in coach.load_registry()["lessons"]["acme"]}
     assert (kept["keys"], kept["naming"]) == (decided, naming)
@@ -789,9 +792,8 @@ def test_a_watched_topic_unseen_for_more_than_180_days_of_the_runs_time_is_forgo
         return {**WATCHED, "id": id, "decision": decision, "evidence": [
             {**WATCHED["evidence"][0], "mr": f"acme/app!{d}", "finished": days_before(d)} for d in days]}
     folder = run_folder(tmp_path, collected(), [])  # collected 2026-11-30T10:00; by today's clock fresh is past 180
-    coach.save_json(coach.HOME / "registry.json", {**coach.load_registry(), "lessons": {"acme": [
-        entry("stale", "watching", 181), entry("fresh", "watching", 400, 179),  # its last merge request counts
-        entry("later", "later", 400), entry("rejected", "rejected", 400), entry("taken", "taken", 400)]}})
+    seed_lessons(entry("stale", "watching", 181), entry("fresh", "watching", 400, 179),  # its last merge request counts
+                 entry("later", "later", 400), entry("rejected", "rejected", 400), entry("taken", "taken", 400))
     coach.main(["record", str(folder)])
     assert [entry["id"] for entry in coach.load_registry()["lessons"]["acme"]] == [
         "fresh", "later", "rejected", "taken"]
