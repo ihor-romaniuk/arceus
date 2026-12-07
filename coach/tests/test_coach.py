@@ -18,6 +18,7 @@ spec = importlib.util.spec_from_file_location("coach", ROOT / "coach" / "skills"
 coach = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(coach)
 READ_SERVER = coach.read_server  # nothing_real stands in for it; a test that follows an address to ssh puts it back
+TOKEN = coach.token  # the same for a test of where the token comes from
 
 SERVER = {"code_host": {"url": "https://gitlab.example", "group": "acme", "projects": [], "exclude_repos": [],
                         "include_subgroups": True},
@@ -447,6 +448,60 @@ def test_the_token_goes_only_over_tls_and_never_follows_a_redirect(monkeypatch):
     request = coach.urllib.request.Request("https://gitlab.example/api/v4/projects/1", headers={"PRIVATE-TOKEN": "t"})
     assert coach.NoRedirect().redirect_request(request, None, 302, "Found", {}, "https://elsewhere/") is None
     assert any(isinstance(h, coach.NoRedirect) for h in coach.OPENER.handlers)
+
+
+@pytest.fixture
+def real_token(monkeypatch):
+    """The real token(), read afresh, with none of the machine's own GITLAB_TOKEN."""
+    monkeypatch.setattr(coach, "token", TOKEN)
+    monkeypatch.delenv("GITLAB_TOKEN", raising=False)
+    TOKEN.cache_clear()
+    yield TOKEN
+    TOKEN.cache_clear()
+
+
+def no_keychain(argv, **kwargs):
+    assert argv[0] == "security"
+    raise FileNotFoundError(2, "No such file or directory", "security")
+
+
+@pytest.mark.parametrize("variable", [None, "  \n"])  # unset, or only spaces
+def test_an_audit_without_a_token_where_there_is_no_keychain_asks_for_gitlab_token_in_one_line(
+        tmp_path, monkeypatch, real_token, variable):
+    coach.save_json(coach.HOME / "registry.json", {"projects": {"acme": {"ssh": "u@vm"}}})
+    if variable is not None:
+        monkeypatch.setenv("GITLAB_TOKEN", variable)
+    monkeypatch.setattr(coach.subprocess, "run", no_keychain)  # Linux: no security
+    with pytest.raises(SystemExit) as stop:
+        coach.main(["collect", "acme", "--out", str(tmp_path / "runs"), "--no-mrs"])
+    assert stop.value.code == ("coach: set GITLAB_TOKEN; every run reads the code host with it, the audit too, which "
+                               "lists the project's repositories there (docs/coach.md)")
+    assert not (tmp_path / "runs").exists()
+
+
+@pytest.mark.parametrize("answer", [
+    subprocess.CompletedProcess([], 44, "", "The specified item could not be found in the keychain."),
+    subprocess.CompletedProcess([], 0, " \n", ""),  # an item without a token
+])
+def test_without_a_token_or_the_keychain_item_the_refusal_names_both(monkeypatch, real_token, answer):
+    monkeypatch.setattr(coach.subprocess, "run", lambda *a, **k: answer)
+    with pytest.raises(SystemExit) as stop:
+        real_token()
+    assert stop.value.code == ("coach: set GITLAB_TOKEN or the Keychain item coach-gitlab; every run reads the code "
+                               "host with it, the audit too, which lists the project's repositories there "
+                               "(docs/coach.md)")
+
+
+def test_the_token_is_gitlab_token_else_the_keychain_item_trimmed_and_spaces_are_no_token(monkeypatch, real_token):
+    asked = []
+    monkeypatch.setattr(coach.subprocess, "run", lambda argv, **k: (
+        asked.append(argv), subprocess.CompletedProcess(argv, 0, "glpat-keychain\n", ""))[1])
+    monkeypatch.setenv("GITLAB_TOKEN", " glpat-variable\n")
+    assert real_token() == "glpat-variable" and not asked
+    real_token.cache_clear()
+    monkeypatch.setenv("GITLAB_TOKEN", "  ")
+    assert real_token() == "glpat-keychain"
+    assert asked == [["security", "find-generic-password", "-s", "coach-gitlab", "-w"]]
 
 
 def test_errors_end_in_one_line_not_a_traceback(monkeypatch, tmp_path):

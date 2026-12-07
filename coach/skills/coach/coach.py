@@ -121,12 +121,19 @@ def project_of(registry: dict, name: str) -> dict:
 
 @cache
 def token() -> str:
-    if os.environ.get("GITLAB_TOKEN"):
+    """GITLAB_TOKEN, else the Keychain item coach-gitlab where there is a Keychain (macOS's security); blank is
+    missing. Every run reads the code host with it, the audit too: the project's repositories are listed there, as
+    the runner lists them, not taken from the server's clones."""
+    if os.environ.get("GITLAB_TOKEN", "").strip():
         return os.environ["GITLAB_TOKEN"].strip()
-    found = subprocess.run(["security", "find-generic-password", "-s", "coach-gitlab", "-w"],
-                           capture_output=True, text=True)
-    if found.returncode:
-        sys.exit("coach: set GITLAB_TOKEN or the Keychain item coach-gitlab (docs/coach.md)")
+    why = "every run reads the code host with it, the audit too, which lists the project's repositories there"
+    try:
+        found = subprocess.run(["security", "find-generic-password", "-s", "coach-gitlab", "-w"],
+                               capture_output=True, text=True)
+    except FileNotFoundError:  # no security, so no Keychain: not macOS
+        sys.exit(f"coach: set GITLAB_TOKEN; {why} (docs/coach.md)")
+    if found.returncode or not found.stdout.strip():
+        sys.exit(f"coach: set GITLAB_TOKEN or the Keychain item coach-gitlab; {why} (docs/coach.md)")
     return found.stdout.strip()
 
 
