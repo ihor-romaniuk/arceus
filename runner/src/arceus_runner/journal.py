@@ -8,6 +8,7 @@ import json
 from arceus_runner.db import Task
 from arceus_runner.http import BadRequest, NotFound, ServiceError
 from arceus_runner.integrations import MergeRequest, Repo, key_part
+from arceus_runner.texts import stopped_by
 
 # Which client a journaled action goes through: one that fails holds back only its own actions (retry_pending).
 # Reactions have their own client on the code host (GitLabHost.reactions_client); the rest go to the tracker.
@@ -227,6 +228,8 @@ class Journal:
             task = self.store.task(task_id)
             if kind not in RETRIED or not task or side in unwell:
                 continue
+            if kind in ("reply", "mr_react") and task.state == "stopped" and stopped_by(task.reason):
+                continue  # stopped with `/stop`: nothing more on its merge requests until a `/continue` (stops.py)
             try:
                 data = json.loads(payload or "null")
                 if not isinstance(data, dict):

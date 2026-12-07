@@ -19,11 +19,13 @@ from arceus_runner.screening import is_decision, trusted
 from arceus_runner.texts import (
     CONTINUE,
     QUESTION_KEEP,
+    is_stop,
     no_change_foot,
     no_change_question,
     review_question,
     short_text,
     stop_question,
+    stopped_by,
 )
 
 
@@ -136,10 +138,11 @@ class Questions:
                 comments = self.tracker.comments(task.issue_db_id)
                 # >=: a reply in the same millisecond as the question counts. The engine dedups by
                 # message id, so a comment seen twice is sent once.
-                # A request for a code review is the reviewer's (code_review.py), never an answer to the agent.
+                # A request for a code review is the reviewer's (code_review.py), never an answer to the agent;
+                # nor is a `/stop`, even one that stops nothing (stops.py).
                 candidates = [x for x in comments
                               if x.created >= after and x.author != c.bot_user and x.author in c.allowed_users
-                              and not is_decision(x.text)
+                              and not is_decision(x.text) and not is_stop(x.text)
                               and not (self.reviewer and self.reviewer.claims(task.task_id, x))]
                 # A comment with a file and no text (a screenshot) is an answer too.
                 with_files = self.commented_files(task) if any(not x.text.strip() for x in candidates) else set()
@@ -296,6 +299,10 @@ class Questions:
                          "text": x.text.strip()[len(CONTINUE):].strip()}))
                     self.taken(task, x.id)
                 self.events.emit("continue_requested", task_id=task.task_id, author=x.author, comment=x.id)
+                if stop := self.stop_after(task, comments, x.created):
+                    # A `/stop` written after it, read in the same poll: the `/continue` is called off before it is
+                    # sent, as it would be had the polls fallen between them (stops.py).
+                    self._record_stop(self.store.task(task.task_id), stop, unsent=True)
                 self.retry_pending()
                 break  # one request per failure: the next failure sets a new boundary
 
@@ -339,6 +346,10 @@ class Questions:
         if task.state == "done":
             text = (f"{data['author']} has a follow-up to your answer on the ticket. Answer it the same way: the "
                     f"full answer in `{answer}`, then the outcome succeeded_research. Commit nothing.")
+        elif task.state == "stopped" and (who := stopped_by(task.reason)):
+            text = (f"{data['author']} asked you to continue this task. It had stopped because {who} stopped it with "
+                    "/stop on the ticket: read the ticket for why, then pick it up from where the work stands and "
+                    "finish it.")
         elif task.state == "stopped":
             text = (f"{data['author']} asked you to continue this task. It had stopped because people closed every "
                     "merge request of it without merging any: read on the MRs and the ticket why, then pick it up "
@@ -401,10 +412,11 @@ class Questions:
                     self.store.action_done(k, "superseded")
             # What the ticket said up to the `/continue` is in the request or behind it: only later comments
             # go to the agent as review once the work is published again.
+            # A `/stop` from before this `/continue` is not for the run it starts (stops.py).
+            asked_at = data.get("created") or int(self.now().timestamp() * 1000)
             self.store.update_task(task.task_id, state=state, reason=None, failed_at_ms=None,
                                    attempt_started=self.now().isoformat(), review_rounds=0, ci_attempts=0,
-                                   review_answers=0,
-                                   published_at_ms=data.get("created") or int(self.now().timestamp() * 1000))
+                                   review_answers=0, published_at_ms=asked_at, stop_after_ms=asked_at)
             if hasattr(self.store, "signals"):
                 self.store.drop_signals([sg.id for sg in self.store.signals(task.task_id, unbatched=True)
                                          if sg.kind in ("ticket", "code_review")], "continue")

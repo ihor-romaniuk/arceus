@@ -286,6 +286,8 @@ class Runner:
         self._record_health([Check(f"service.{self.tracker.client.name}", "ok", f"{len(issues)} queued")])
         if self.delivery:
             self.delivery.retry_unreadable(refused)  # the tracker answered: a ticket it refused is tried again
+            # `/stop` first: a stop read in this poll wins over an answer, a `/continue` or a release read with it.
+            self.delivery.check_stops(issues)
             self.delivery.check_answers()
             self.delivery.check_continue()
             self.reviewer.check_requests()

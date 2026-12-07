@@ -504,10 +504,16 @@ class Gate:
 
     # -- held ------------------------------------------------------------------------------------
 
+    def _round(self, task_id: str, code: str) -> str:
+        """Which hold of this text for this task the notices are about: "" for the first, ":<n>" after `/stop`
+        dropped n of them (stops.py). Each has a notice of its own, and only a decision after it counts."""
+        n = self.store.count_actions(f"{task_id}:hold-dropped:{code}:")
+        return f":{n}" if n else ""
+
     def _hold(self, task, kind: str, key: str, row, authors: list[str], resume_state: str, ref: str | None,
               files: tuple[ScreenFile, ...] = ()) -> None:
         code = key[:12]
-        comment_kind = f"security:{code}"
+        comment_kind = f"security:{code}{self._round(task.task_id, code)}"
         body = self._hold_text(kind, code, row, authors, files)
         with self.store.transaction():
             self.store.open_hold(task.task_id, key, kind, json.dumps(authors), resume_state, ref,
@@ -547,7 +553,7 @@ class Gate:
             if hold is None:
                 continue
             code = hold["digest"][:12]
-            act = self.store.action(f"{task.task_id}:comment:security:{code}")
+            act = self.store.action(f"{task.task_id}:comment:security:{code}{self._round(task.task_id, code)}")
             if not act or act[0] != "done" or not act[1]:
                 continue  # the notice is not on the ticket yet: retry_pending() posts it first
             after = json.loads(act[1])[1]
@@ -572,11 +578,12 @@ class Gate:
 
     def _release(self, task, hold, who: str) -> None:
         code = hold["digest"][:12]
+        said = f"security-allowed:{code}{self._round(task.task_id, code)}"
         with self.store.transaction():
             self.store.close_hold(task.task_id, hold["digest"], "allowed", who, self.d.now().isoformat())
             self.store.update_task(task.task_id, state=hold["resume_state"])
-            self.store.action_intent(f"{task.task_id}:comment:security-allowed:{code}", task.task_id, "comment",
-                                     json.dumps({"kind": f"security-allowed:{code}", "text": (
+            self.store.action_intent(f"{task.task_id}:comment:{said}", task.task_id, "comment",
+                                     json.dumps({"kind": said, "text": (
                                          f"{who} released it: the agent gets exactly the text that was held.")}))
         self.events.emit("security_released", task_id=task.task_id, code=code, by=who, kind=hold["kind"])
         self.d.retry_pending()
@@ -587,13 +594,14 @@ class Gate:
         only dropped: the work under review goes on as it was."""
         if hold["kind"] == "review_request":
             code = hold["digest"][:12]
+            said = f"security-rejected:{code}{self._round(task.task_id, code)}"
             with self.store.transaction():
                 self.store.decide_screening(hold["digest"], "rejected", who, self.d.now().isoformat())
                 self.store.close_hold(task.task_id, hold["digest"], "rejected", who, self.d.now().isoformat())
                 self.store.update_task(task.task_id, state=hold["resume_state"])
                 self._drop(hold["kind"], hold["ref"])
-                self.store.action_intent(f"{task.task_id}:comment:security-rejected:{code}", task.task_id, "comment",
-                                         json.dumps({"kind": f"security-rejected:{code}", "text": (
+                self.store.action_intent(f"{task.task_id}:comment:{said}", task.task_id, "comment",
+                                         json.dumps({"kind": said, "text": (
                                              f"{who} rejected it: no code review was run.")}))
             self.events.emit("security_rejected", task_id=task.task_id, code=code, by=who, kind=hold["kind"])
             self.d.retry_pending()

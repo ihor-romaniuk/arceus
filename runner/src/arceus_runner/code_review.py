@@ -69,7 +69,7 @@ from arceus_runner.review_text import (AUTO_PREFIX, FIX_KIND, REPORT_CRITERIA, R
 from arceus_runner.run_lifecycle import STEP_ERRORS, changed, past, step_each, write_atomic
 from arceus_runner.config import DOC_PATHS, TEST_PATHS, RepoChecks
 from arceus_runner.db import ACTIVE_STATES, REVIEW_UNDER_WAY, ReviewRequest, ReviewStore, Task
-from arceus_runner.texts import ProjectNotesError
+from arceus_runner.texts import ProjectNotesError, is_stop
 from arceus_runner.engine import ReportReview
 from arceus_runner.gitops import HOME_BRANCH, restore_workspace
 from arceus_runner.http import AuthError, NotFound, ServiceError
@@ -225,10 +225,12 @@ class ReviewAgent(ReviewTexts, MergeWatch):
     def _ticket_comments(self, task: Task) -> list[Comment]:
         """The ticket's comments as the reviewer reads them: without the security screen's own exchange (the
         runner's hold notice, a reviewer's decision, the release), so a request a reviewer released is the
-        same text when it is screened again, and is let through instead of held once more."""
+        same text when it is screened again, and is let through instead of held once more; and without `/stop`
+        commands, which are the runner's (stops.py)."""
         bot = self.cfg.tracker.bot_user
         return [x for x in self.tracker.comments(task.issue_db_id)
-                if not is_decision(x.text) and not (x.author == bot and "[arceus:security" in x.text)]
+                if not is_decision(x.text) and not is_stop(x.text)
+                and not (x.author == bot and "[arceus:security" in x.text)]
 
     def _mr_comments(self, mrs: list[dict]) -> list[tuple[str, Note]]:
         """What people wrote on the merge requests under review, oldest first, with each one's repository: a decision

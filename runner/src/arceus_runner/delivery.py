@@ -46,6 +46,7 @@ from arceus_runner.relevance import Addressing, Relevance
 from arceus_runner.research import ResearchRuns
 from arceus_runner.screening import Classify, Gate, is_decision, trusted
 from arceus_runner.publish import Publisher
+from arceus_runner.stops import Stops
 from arceus_runner.workspace import AgentContext, Workspace
 from arceus_runner.texts import (
     CONTINUE,
@@ -54,6 +55,7 @@ from arceus_runner.texts import (
     START_REFUSED,
     accepted_outside,
     comments_section,
+    is_stop,
     log_hint,
     outside_notes,
     parent_section,
@@ -112,7 +114,7 @@ def _hours(d) -> str:
 
 FETCHED_KEPT = 4  # deliveries whose fetched files are kept in memory while they wait (Delivery._fetched): at most
                   # 4 × materials.MAX_TOTAL_BYTES
-class Delivery(Questions, ResearchRuns, Journal):
+class Delivery(Questions, ResearchRuns, Journal, Stops):
     def __init__(self, cfg: Config, store: TaskStore, events: EventLog, tracker: IssueTracker, host: CodeHost,
                  engine: Engine, git: Git, classify: Classify, now: Callable[[], datetime] = lambda: datetime.now(UTC),
                  relevance: Relevance | None = None):
@@ -147,6 +149,7 @@ class Delivery(Questions, ResearchRuns, Journal):
         self._engine_seen: dict[str, tuple] = {}  # task id → the engine's state last written as engine_state
         self._action_waits: dict[str, str] = {}  # journal key → why it waits, said once (retry_pending)
         self.published: set[str] = set()  # tasks published since the loop last read their MRs (loop.tick)
+        self._stop_read: dict[str, tuple[int, str]] = {}  # queued ticket → (changed, tag) as read for `/stop`
         # (task id, comment ids) → the files as fetched, and what the tracker said of them: a follow-up that waits
         # for the workspace is not downloaded again on every tick.
         self._fetched: dict[tuple, tuple[tuple, list[materials.Material]]] = {}
@@ -273,7 +276,8 @@ class Delivery(Questions, ResearchRuns, Journal):
         kind = "research" if c.tags.research in tags else "code"
         base = dict(task_id=details.key, issue_db_id=details.db_id, summary=details.summary[:300],
                     tag_author=decision.author, base_branch="", question_id=None, question_at_ms=None,
-                    reason=None, mr_urls="[]", attempt_started=None, kind=kind)
+                    reason=None, mr_urls="[]", attempt_started=None, kind=kind,
+                    stop_after_ms=decision.tagged_at_ms)  # a `/stop` from before the tag is not for this run
         repos = self.workspace.group()
         if not repos:
             if taken_over:
@@ -499,10 +503,11 @@ class Delivery(Questions, ResearchRuns, Journal):
     def _people_comments(self, task: Task) -> list[Comment]:
         """The ticket's comments from people, oldest first: not the runner's own, not a security reviewer's decision,
         not a bare `/continue` (a command to the runner that says nothing of the work, and would make a text a
-        reviewer rejected look new), not a request to the code reviewer (its, as for an answer: check_answers)."""
+        reviewer rejected look new), not a `/stop` (the runner's, stops.py), not a request to the code reviewer (its,
+        as for an answer: check_answers)."""
         bot = self.cfg.tracker.bot_user
         return [x for x in self.tracker.comments(task.issue_db_id) if x.author != bot and not is_decision(x.text)
-                and x.text.strip().lower() != CONTINUE
+                and x.text.strip().lower() != CONTINUE and not is_stop(x.text)
                 and not (self.reviewer and self.reviewer.claims(task.task_id, x))]
 
     def _parent(self, details: IssueDetails) -> IssueDetails | None:
@@ -629,8 +634,17 @@ class Delivery(Questions, ResearchRuns, Journal):
             self.retry_pending()
         except OSError as e:  # the journal itself cannot be read: the tasks are followed all the same
             self.events.emit("reconcile_failed", reason=str(e))
+        try:
+            stopping = self.store.pending_stops()
+        except OSError:  # the journal cannot be read (said above): the tasks are followed all the same
+            stopping = {}
         for task in self.store.tasks("claimed", "dispatched", "publishing"):
             try:
+                if task.task_id in stopping:
+                    # Stopped with `/stop`: its worker ended and nothing else, however its engine record reads.
+                    key, payload = stopping[task.task_id]
+                    self.finish_stop(task, key, json.loads(payload or "{}"))
+                    continue
                 self._reconcile(task)
             except (ServiceError, EngineError, GitError, OSError) as e:  # OSError: a full disk, a file it may not write
                 self.events.emit("reconcile_failed", task_id=task.task_id, reason=str(e))
@@ -1266,13 +1280,15 @@ class Delivery(Questions, ResearchRuns, Journal):
         except ServiceError as e:
             self.events.emit("notify_pending", task_id=task.task_id, reason=str(e))
 
-    def _save_progress(self, task: Task) -> None:
-        """The failed attempt's uncommitted work, committed on the task branch where it stands.
+    def _save_progress(self, task: Task, how: str = "failed") -> tuple[list[str], list[str]]:
+        """The failed (or `/stop`ped: `how`) attempt's uncommitted work, committed on the task branch where it
+        stands. Returns the repositories where there was some, and those where it could not be committed (with why).
 
         Nothing is lost for a later `/continue`, and the shared workspace is clean for the next task
         (Bulava refuses to start on a dirty tree). It is reviewed with the rest before anything is
         published; the runner never pushes a commit Codex did not accept.
         """
+        saved, failed = [], []
         for name in self.workspace.names(task):
             path = self.cfg.paths.workspace / name
             try:
@@ -1280,11 +1296,14 @@ class Delivery(Questions, ResearchRuns, Journal):
                 if not (path / ".git").exists() or self.git.current_branch(path) != task.branch \
                         or self.git.is_clean(path):
                     continue
-                sha = self.git.commit_all(path, f"WIP [{task.task_id}]: uncommitted work of a failed attempt, "
+                sha = self.git.commit_all(path, f"WIP [{task.task_id}]: uncommitted work of a {how} attempt, "
                                                 "kept by the Arceus runner")
                 self.events.emit("progress_saved", task_id=task.task_id, repo=name, sha=sha)
+                saved.append(name)
             except GitError as e:
                 self.events.emit("progress_not_saved", task_id=task.task_id, repo=name, reason=str(e))
+                failed.append(f"`{name}`: {str(e)[:300]}")
+        return saved, failed
 
     def _end_unfinished(self, task: Task, name: str, path: Path) -> str | None:
         """A rebase, cherry-pick, revert or merge the attempt left half done is undone: the branch is back as it

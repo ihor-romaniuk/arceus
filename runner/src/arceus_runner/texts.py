@@ -16,8 +16,36 @@ from arceus_runner.integrations import Comment, IssueDetails, IssueTracker, Repo
 from arceus_runner.replies import unattributed
 from arceus_runner.times import parse_time
 
-# Why the engine refused to start a task, by its exit code (engine/SERVER.md).
 CONTINUE = "/continue"  # a comment that starts with this, from someone allowed, resumes a failed task (_continuable)
+STOP = "/stop"  # `/stop <KEY>` on the ticket <KEY> stops the runner's work on it (stops.py)
+STOPPED = "stopped with /stop"  # how a task stopped by that command begins its reason: `/continue` words it so
+TICKET_KEY = re.compile(r"[A-Za-z][A-Za-z0-9_]*-\d+")
+
+
+def parse_stop(text: str) -> str | None:
+    """A comment whose first line is the `/stop` command: the ticket key written after it ("" when none), None when
+    the comment is no such command. A quote (`> /stop`), code, `/stopper` or a word before it is not one; lines
+    below the first are the person's own words and change nothing."""
+    lines = text.strip().splitlines()
+    words = lines[0].split() if lines else []
+    if not words or words[0].lower() != STOP:
+        return None
+    return words[1] if len(words) > 1 else ""
+
+
+def is_stop(text: str) -> bool:
+    """A command to the runner, whether or not it stops anything: never an answer, a review note or the ticket's
+    text for the agent."""
+    return parse_stop(text) is not None
+
+
+def stopped_by(reason: str | None) -> str | None:
+    """Who stopped a task with `/stop`, from its reason; None when it stopped otherwise."""
+    prefix = f"{STOPPED} by "
+    return reason.removeprefix(prefix) if reason and reason.startswith(prefix) else None
+
+
+# Why the engine refused to start a task, by its exit code (engine/SERVER.md).
 START_REFUSED = {
     76: "the repository folder is not a git repository",
     77: "the working tree has uncommitted changes from an earlier attempt",

@@ -716,3 +716,14 @@ MIGRATIONS.append(
     ALTER TABLE trigger_decisions ADD COLUMN let_go_at TEXT;
     """
 )
+
+
+MIGRATIONS.append(
+    # 29: `/stop <KEY>` on a ticket (stops.py). A task is stopped only by a `/stop` written at or after
+    # `stop_after_ms`, when its current run was asked for: the tag's time when it was taken, the `/continue` comment's
+    # when it was resumed. So an older `/stop` never stops a later run. A task already there counts from the upgrade.
+    """
+    ALTER TABLE tasks ADD COLUMN stop_after_ms INTEGER;
+    UPDATE tasks SET stop_after_ms = CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)
+    """
+)

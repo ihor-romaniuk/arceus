@@ -52,6 +52,7 @@ from arceus_runner.http import BadRequest, NotFound, ServiceError
 from arceus_runner.integrations import CodeHost, Comment, MRStatus, Note, key_part
 from arceus_runner.relevance import FOR, NOT, UNADDRESSED, Item, Message, ticket_item
 from arceus_runner.screening import is_decision
+from arceus_runner.texts import is_stop
 from arceus_runner.times import parse_time
 
 KIND_TITLES = {
@@ -499,6 +500,8 @@ class ReviewLoop:
                     continue  # a request to the reviewer (code_review.py), not to the agent that wrote the code
                 if is_decision(x.text):
                     continue  # a security reviewer's decision on a held text: the runner's, not a review comment
+                if is_stop(x.text):
+                    continue  # `/stop`, even one that stops nothing: the runner's (stops.py), never a request or context
                 mention = self.d.addressing.mentions_tracker_bot(x.text)
                 eyes = self._ticket_for_agent(task, x, everything, mention, now)
                 if eyes is None:

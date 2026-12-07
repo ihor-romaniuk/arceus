@@ -68,6 +68,7 @@ class TriggerDecision:
     announced: bool
     # Its values of the queue's fields, as accepted_untaken() ordered it by: (field, the value's name or "" when empty).
     order: tuple[tuple[str, str], ...] = ()
+    tagged_at_ms: int = 0  # when the tag was put on, as the tracker's history says: a `/stop` before it is older
 
 
 # runner_state's key for the queue's fields as the tracker last gave them (TaskStore.set_queue_order).
@@ -179,7 +180,7 @@ class Store:
         if not row:
             return None
         return TriggerDecision(row["issue_key"], row["tag_activity_id"], row["author"], bool(row["accepted"]),
-                               bool(row["announced"]))
+                               bool(row["announced"]), tagged_at_ms=row["tagged_at_ms"])
 
     def record_trigger(self, issue_key: str, tag_activity_id: str, author: str, accepted: bool,
                        tagged_at_ms: int) -> TriggerDecision:
@@ -224,7 +225,7 @@ class Store:
 TASK_FIELDS = ("task_id", "issue_db_id", "state", "summary", "tag_author", "repo", "repo_path", "branch",
                "base_branch", "question_id", "question_at_ms", "reason", "mr_urls", "attempt_started",
                "extra_repos", "review_rounds", "ci_attempts", "published_at_ms", "failed_at_ms",
-               "review_answers", "kind", "question", "attempt_pause")
+               "review_answers", "kind", "question", "attempt_pause", "stop_after_ms")
 TASK_COLUMNS = (*TASK_FIELDS, "updated_at")  # read: the last change is set by the store itself, never written
 
 
@@ -255,6 +256,7 @@ class Task:
                              # review: people's merge requests, which the runner only reviews (code_review.py)
     question: str | None = None  # JSON {id, text, options, blocked[, review, no_change]}: the last question asked
     attempt_pause: str | None = None  # JSON {dispatch, since, total}: the attempt's pauses for a usage limit
+    stop_after_ms: int | None = None  # a `/stop` written before this (ms) is not for the run now (stops.py)
     updated_at: str = ""     # when the record last changed: for a task that is over, when it ended
 
     @property
@@ -363,7 +365,8 @@ class TaskStore(Store):
             return issues.get(key, empty)  # not seen in the queue by the last read: empty in every field
 
         decisions = [TriggerDecision(r["issue_key"], r["tag_activity_id"], r["author"], True, bool(r["announced"]),
-                                     tuple((f, name) for f, (_, name) in zip(fields, order(r["issue_key"]))))
+                                     tuple((f, name) for f, (_, name) in zip(fields, order(r["issue_key"]))),
+                                     r["tagged_at_ms"])
                      for r in rows]
         if fields:
             # Stable: tickets equal in every field keep the tag order of the statement.
@@ -459,9 +462,19 @@ class TaskStore(Store):
             (idem_key, task_id, kind, payload),
         )
 
+    def pending_stops(self) -> dict[str, tuple[str, str | None]]:
+        """`/stop` requests recorded for a task at work whose worker is not confirmed ended yet: task id → (key,
+        payload). The task keeps its state, and with it the workspace, until then (stops.py)."""
+        return {t: (k, p) for k, t, kind, p in self.pending_actions() if kind == "stop"}
+
     def pending_continues(self) -> list[tuple[str, str, str | None]]:
         """`/continue` requests recorded but not yet taken by Bulava: (key, task id, payload)."""
         return [(k, t, p) for k, t, kind, p in self.pending_actions() if kind == "continue"]
+
+    def actions_from(self, prefix: str) -> list[tuple[str, str | None]]:
+        """(status, result) of every action whose idempotency key starts with `prefix`."""
+        return [(r["status"], r["result"]) for r in self.conn.execute(
+            "SELECT status, result FROM actions WHERE substr(idem_key, 1, ?) = ?", (len(prefix), prefix)).fetchall()]
 
     def count_actions(self, prefix: str) -> int:
         """How many actions have an idempotency key that starts with `prefix`, done or not."""
@@ -520,6 +533,11 @@ class TaskStore(Store):
     def open_hold_of(self, task_id: str) -> sqlite3.Row | None:
         return self.conn.execute("SELECT * FROM security_holds WHERE task_id = ? AND status = 'open'"
                                  " ORDER BY held_at DESC LIMIT 1", (task_id,)).fetchone()
+
+    def drop_hold(self, task_id: str, digest: str) -> None:
+        """A hold nothing waits on any more: its task was stopped with `/stop` (stops.py). Should the same text come
+        back for the task after a `/continue`, it is held again, as a new hold."""
+        self.conn.execute("DELETE FROM security_holds WHERE task_id = ? AND digest = ?", (task_id, digest))
 
     def close_hold(self, task_id: str, digest: str, status: str, by: str, at: str) -> None:
         self.conn.execute("UPDATE security_holds SET status = ?, decided_by = ?, decided_at = ?"
