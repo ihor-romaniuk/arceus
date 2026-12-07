@@ -518,7 +518,7 @@ def test_a_rejected_lesson_comes_back_only_with_a_merge_request_finished_after_t
 
 TAKEN = {"id": "waits", "title": "Waits", "level": "project", "at": "2026-11-05",  # as record keeps it
          "decided": "2026-11-05T09:00:00+00:00", "run": "2026-11-04T10:00:00+00:00", "decision": "taken", "reason": "",
-         "evidence": ["acme/app!0"]}
+         "evidence": [{"mr": "acme/app!0", "url": "u0", "finished": "2026-11-01", "quote": "t"}]}
 
 
 @pytest.mark.parametrize("enforce, held", [("lint", True), ("test", True), ("runner", True),
@@ -554,6 +554,95 @@ def test_a_review_lesson_taken_before_that_came_back_is_tagged_and_says_a_check_
     assert ('<p class="note">Принят 2026-11-05, но повторился: текст правила не удержал, держим проверкой.</p>'
             in back)
     assert "принят ранее" not in new + audit and 'class="note"' not in new + audit
+
+
+THIN = ("lesson 1 (waits): a review lesson needs two merge requests, at least one of this run, or a task that failed; "
+        "the ones earlier_lessons keeps for its id count toward the two")
+
+
+def test_two_runs_of_one_lesson_keep_the_merge_requests_of_both_and_the_newer_decision(tmp_path):
+    first = run_folder(tmp_path, collected(), [lesson()])  # !1 with its note, !2 whole
+    coach.main(["record", str(first), "--later", "1"])
+    second = tmp_path / "second"  # a later run: !1 and !2 were reviewed, only !3 is new, and it is seen once
+    data = collected(collected_at="2026-12-07T10:00:00+00:00", earlier_lessons=coach.load_registry()["lessons"]["acme"],
+                     mrs=[{"ref": "acme/app!3", "project_id": 7, "iid": 3, "url": "u3", "title": "t", "state": "merged",
+                           "finished": "2026-12-04T10:00:00Z",
+                           "threads": [[{"id": 30, "author": "qa", "at": "2026-12-03T10:00:00Z", "body": "x" * 700}]]}])
+    coach.save_json(second / "input.json", data)
+    coach.save_json(second / "lessons.json", [lesson(evidence=[{"mr": "acme/app!3", "note": 30}])])
+    coach.main(["render", str(second)])  # passes the threshold with the two merge requests run 1 kept
+    assert '<a href="u1">acme/app!1</a> · lead · 2026-11-20' in (second / "report.html").read_text()
+    coach.main(["record", str(second), "--take", "1"])
+    [kept] = coach.load_registry()["lessons"]["acme"]
+    assert (kept["decision"], kept["run"]) == ("taken", "2026-12-07T10:00:00+00:00")
+    assert kept["evidence"] == [
+        {"mr": "acme/app!1", "url": "u1", "finished": "2026-11-11", "quote": "b", "note": 10, "author": "lead",
+         "at": "2026-11-20T10:00:00Z"},
+        {"mr": "acme/app!2", "url": "u2", "finished": "2026-11-12", "quote": "t"},
+        {"mr": "acme/app!3", "url": "u3", "finished": "2026-12-04T10:00:00Z", "quote": "x" * 600, "note": 30,
+         "author": "qa", "at": "2026-12-03T10:00:00Z"}]  # cut as the report cuts it
+    coach.main(["record", str(second), "--take", "1"])  # the same run recorded again
+    assert coach.load_registry()["lessons"]["acme"][0]["evidence"] == kept["evidence"]
+
+
+@pytest.mark.parametrize("decision", ["later", "taken", "rejected"])
+def test_a_review_lesson_counts_toward_two_the_merge_requests_kept_for_its_id_whatever_was_decided(decision):
+    data = collected(earlier_lessons=[{**TAKEN, "decision": decision}])  # !0, kept before the decision
+    assert coach.check(data, [lesson(evidence=[{"mr": "acme/app!3"}], enforce="lint")]) == []
+
+
+def test_merge_requests_kept_for_a_lesson_make_none_without_one_of_this_run_and_are_never_cited():
+    two = {**TAKEN, "decision": "later", "evidence": [*TAKEN["evidence"], {**TAKEN["evidence"][0], "mr": "acme/app!9"}]}
+    data = collected(earlier_lessons=[two])
+    assert coach.check(data, [lesson(evidence=[{"file": "server:project_notes"}])]) == [THIN]
+    assert coach.check(data, [lesson(evidence=[{"mr": "acme/app!0"}, {"mr": "acme/app!3"}])]) == [
+        "lesson 1 (waits): {'mr': 'acme/app!0'} was not collected"]  # the registry counts it; the model cites this run
+
+
+@pytest.mark.parametrize("earlier", [
+    [],
+    [{**TAKEN, "id": "other", "decision": "later"}],
+    [{**TAKEN, "decision": "later", "evidence": [{"mr": "acme/app!3"}]}],  # the same merge request, read again
+], ids=["none-kept", "kept-for-another-id", "the-same-one-kept"])
+def test_one_merge_request_of_this_run_without_another_kept_for_its_id_is_refused(earlier):
+    assert coach.check(collected(earlier_lessons=earlier), [lesson(evidence=[{"mr": "acme/app!3"}])]) == [THIN]
+
+
+def test_an_older_registrys_refs_count_show_as_refs_and_record_keeps_them_beside_the_new_items(tmp_path):
+    old = {**TAKEN, "decision": "later", "evidence": ["acme/app!0"]}  # as the registry kept a lesson's evidence before
+    data, thin = collected(earlier_lessons=[old]), lesson(evidence=[{"mr": "acme/app!3"}])
+    assert coach.check(data, [thin]) == []
+    page = coach.report(data, [thin])
+    assert '<div class="label">Раньше</div><blockquote><cite>acme/app!0</cite></blockquote>' in page
+    assert 'class="strip"' not in page  # the old one has no date: one date is no strip
+    folder = run_folder(tmp_path, data, [thin])
+    coach.save_json(coach.HOME / "registry.json", {**coach.load_registry(), "lessons": {"acme": [old]}})
+    coach.main(["record", str(folder), "--take", "1"])
+    assert coach.load_registry()["lessons"]["acme"][0]["evidence"] == [
+        {"mr": "acme/app!0"}, {"mr": "acme/app!3", "url": "u3", "finished": "2026-11-13", "quote": "t"}]
+
+
+def test_a_bare_ref_an_older_registry_kept_goes_once_its_merge_request_is_kept_whole(tmp_path):
+    old = {**TAKEN, "decision": "later", "evidence": ["acme/app!1", "acme/app!0"]}
+    data = collected(earlier_lessons=[old])
+    folder = run_folder(tmp_path, data, [lesson()])  # cites !1 with its note 10, and !2
+    coach.save_json(coach.HOME / "registry.json", {**coach.load_registry(), "lessons": {"acme": [old]}})
+    coach.main(["record", str(folder), "--later", "1"])
+    kept = coach.load_registry()["lessons"]["acme"][0]["evidence"]
+    assert [(item["mr"], item.get("note")) for item in kept] == [
+        ("acme/app!0", None), ("acme/app!1", 10), ("acme/app!2", None)]  # !1 once, whole; !0 stays a bare ref
+
+
+def test_the_report_shows_what_the_registry_kept_of_earlier_merge_requests_and_dates_them_on_the_strip():
+    kept = {**TAKEN, "decision": "later", "evidence": [
+        {"mr": "acme/app!0", "url": "u0", "finished": "2026-10-01T10:00:00Z", "quote": "use a <b>timeout</b>",
+         "note": 5, "author": "lead", "at": "2026-09-30T10:00:00Z"},
+        {"mr": "acme/app!1", "url": "u1", "finished": "2026-11-11", "quote": "t"}]}  # cited again in this run
+    page = coach.report(collected(earlier_lessons=[kept]), [lesson()])  # !0 is not among this run's merge requests
+    assert ('<div class="label">Раньше</div><blockquote>use a &lt;b&gt;timeout&lt;/b&gt;<cite><a href="u0">acme/app!0'
+            '</a> · lead · 2026-09-30</cite></blockquote><div class="label">Куда</div>') in page
+    assert '<div class="ends"><span>2026-10-01</span><span>2026-11-12</span></div>' in page
+    assert page.count('<b style="left:') == 3  # !0 kept, !1 and !2 of this run
 
 
 def test_two_lessons_with_one_id_are_refused_and_one_lesson_gets_one_decision(tmp_path):
