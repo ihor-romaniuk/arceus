@@ -717,6 +717,7 @@ class Batch:
 # A review in these states has the shared workspace switched to what it reviews (code_review.py).
 REVIEW_HOLDS = ("preparing", "running", "restoring")
 REVIEW_UNDER_WAY = ("pending", *REVIEW_HOLDS, "publishing")  # asked for and not settled yet
+REVIEW_APPROVED = ("approved", "attention")  # outcomes of a review that approved every merge request it judged
 REVIEW_FIELDS = ("state", "snapshot", "verdict", "result", "outcome", "reason", "started_at")
 
 

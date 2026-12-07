@@ -60,7 +60,11 @@ class MergeWatch:
                                           f"{marker}")
                 self.events.emit("review_approval_revoked" if revoked else "review_approval_outdated",
                                  task_id=task.task_id, review=row.id, url=mr["url"], reason=why, sha=st.sha, by=by)
-            self.store.action_done(key)
+            # Outlived even when the code host had already dropped it (a project that resets approvals on push).
+            with self.store.transaction():
+                tags = self.d.journal_approval_withdrawn(task)
+                self.store.action_done(key)
+            self.d.apply_tags_on(task, tags)
             return
 
     def merged_check(self, task: Task, project_id, iid, st: MRStatus) -> None:

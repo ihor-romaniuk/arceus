@@ -33,6 +33,9 @@ tracker:
   #   answered:                        # research ticket (agent-research): the answer is posted, each /continue too
   #     add: [answered]
   #     remove: []
+  #   approved:                        # /review approved every MR; `add` comes off once an approval no longer stands
+  #     add: [agent-approved]
+  #     remove: []
   # Tags that name a platform, and the repositories (workspace paths) its work goes to. Every tag reaches the
   # agent and the reviewers anyway; a tag listed here also holds back the MRs until one of its repositories changed.
   # platforms:

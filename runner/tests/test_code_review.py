@@ -1936,6 +1936,80 @@ def test_a_later_review_takes_an_earlier_approval_back(w):
     assert revoked["review"] == "ACME-1.review-2"
 
 
+APPROVED_TAG = "agent-approved"
+
+
+@pytest.fixture
+def tagged(tmp_path):
+    """tracker.tags_on.approved adds one tag and removes another; the ticket carries the one it removes."""
+    w = world(tmp_path, tracker={"tags_on": {"approved": {"add": [APPROVED_TAG], "remove": ["in review"]}}})
+    w.yt.tags |= {APPROVED_TAG, "in review"}
+    yield w
+    w.close()
+
+
+def approved_ticket(w: World) -> None:
+    publish(w)
+    w.yt.issue_tags["2-1"] |= {"in review"}
+    ask(w)
+    write_verdict(w)
+    finish(w)
+    assert w.gl.mrs[0]["approved_by"] == ["acme-review-bot"]
+
+
+def tag_writes(w: World, tag: str) -> list:
+    return [r.method for r in w.yt.requests
+            if r.method in ("POST", "DELETE") and "/tags" in r.url.path and tag in (r.content.decode() + r.url.path)]
+
+
+def test_a_review_that_approves_every_merge_request_tags_the_ticket_once(tagged):
+    w = tagged
+    approved_ticket(w)
+    assert APPROVED_TAG in w.yt.issue_tags["2-1"] and "in review" not in w.yt.issue_tags["2-1"]
+    assert {(e["tag"], e["added"]) for e in w.events_named("ticket_tagged")} >= {(APPROVED_TAG, True),
+                                                                                 ("in review", False)}
+    w.tick()
+    w.tick()
+    assert tag_writes(w, APPROVED_TAG) == ["POST"]
+
+
+def test_a_review_that_does_not_approve_touches_no_approval_tag(tagged):
+    w = tagged
+    publish(w)
+    ask(w)
+    write_verdict(w, verdict="changes", findings=[{"severity": "blocker", **BACKED, "text": "It breaks the build"}])
+    finish(w)
+    assert w.store.review(RID).outcome == "changes"
+    assert APPROVED_TAG not in w.yt.issue_tags.get("2-1", set()) and tag_writes(w, APPROVED_TAG) == []
+
+
+def test_a_later_review_that_does_not_approve_takes_the_tag_off(tagged):
+    w = tagged
+    approved_ticket(w)
+    with w.store.transaction():  # the same commits reviewed again, as in the test above
+        snap = json.loads(w.store.review(RID).snapshot)
+        snap.pop("rules")
+        w.store.update_review(RID, snapshot=json.dumps(snap))
+    ask(w, "/review")
+    assert APPROVED_TAG in w.yt.issue_tags["2-1"]  # still approved while the second review runs
+    write_verdict(w, rid="ACME-1.review-2", verdict="changes",
+                  findings=[{"severity": "blocker", **BACKED, "text": "The new file breaks the build"}])
+    finish(w, rid="ACME-1.review-2")
+    assert APPROVED_TAG not in w.yt.issue_tags["2-1"]
+    assert "in review" not in w.yt.issue_tags["2-1"]  # what the approval removed is not put back
+    assert tag_writes(w, APPROVED_TAG) == ["POST", "DELETE"]
+
+
+def test_new_commits_take_the_approval_tag_off_once(tagged):
+    w = tagged
+    approved_ticket(w)
+    w.gl.mrs[0]["sha"] = "f" * 40  # new commits nobody reviewed
+    w.tick()
+    assert w.gl.mrs[0]["approved_by"] == [] and APPROVED_TAG not in w.yt.issue_tags["2-1"]
+    w.tick()
+    assert tag_writes(w, APPROVED_TAG) == ["POST", "DELETE"]
+
+
 def test_without_an_approver_it_says_so_instead_of_approving(tmp_path):
     w = world(tmp_path, approver=False)
     publish(w)

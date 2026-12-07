@@ -116,6 +116,10 @@ class TagsOn(Strict):
     merged: TagChange = TagChange()
     # The answer to a research ticket is posted (each run, `/continue` included).
     answered: TagChange = TagChange()
+    # A `/review` approved every merge request of the ticket. The tags it added come off once that approval no longer
+    # stands: a later review does not approve them all, or an approval is taken back (new commits, another target, a
+    # changed ticket). What it removed is not put back.
+    approved: TagChange = TagChange()
 
 
 class TrackerStates(Strict):

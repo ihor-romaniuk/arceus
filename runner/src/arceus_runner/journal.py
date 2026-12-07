@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 
-from arceus_runner.db import Task
+from arceus_runner.db import REVIEW_APPROVED, Task
 from arceus_runner.http import BadRequest, NotFound, ServiceError
 from arceus_runner.integrations import MergeRequest, Repo, key_part
 from arceus_runner.texts import stopped_by
@@ -177,6 +177,29 @@ class Journal:
         for key, data in plan:
             self.store.action_intent(key, task.task_id, "step_tag", json.dumps(data))
         return [key for key, _ in plan]
+
+    def journal_approval_tags(self, task: Task, review_id: str) -> list[str]:
+        """`tracker.tags_on.approved` for a `/review` that approved every merge request of the ticket, journaled
+        under that review. Returns their keys for apply_tags_on()."""
+        return self.journal_tags_on(task, "approved", key_part(review_id))
+
+    def journal_approval_withdrawn(self, task: Task) -> list[str]:
+        """The tags `tracker.tags_on.approved` added for the ticket's newest approving `/review`, journaled to come
+        off: that approval no longer stands. Nothing when that review added none, or they came off already.
+        Call it inside the transaction of the step that ended the approval; returns the keys for apply_tags_on()."""
+        approving = [r for r in self.store.reviews("done", task_id=task.task_id) if r.outcome in REVIEW_APPROVED]
+        if not approving:
+            return []
+        at = key_part(approving[-1].id)
+        if not self.store.count_actions(f"{task.task_id}:tags_on:approved:{at}:add:"):
+            return []
+        keys = []
+        for tag in self.cfg.tracker.tags_on.approved.add:
+            key = f"{task.task_id}:tags_on:approval-withdrawn:{at}:remove:{key_part(tag)}"
+            self.store.action_intent(key, task.task_id, "step_tag",
+                                     json.dumps({"tag": tag, "add": False, "step": "approved"}))
+            keys.append(key)
+        return keys
 
     def apply_tags_on(self, task: Task, keys: list[str]) -> None:
         """Put the journaled step tags on the ticket. A tracker outage leaves them, in order, to retry_pending()."""

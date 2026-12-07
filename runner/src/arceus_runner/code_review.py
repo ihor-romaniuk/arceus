@@ -68,7 +68,7 @@ from arceus_runner.review_text import (AUTO_PREFIX, FIX_KIND, REPORT_CRITERIA, R
                                        attention_matches)
 from arceus_runner.run_lifecycle import STEP_ERRORS, changed, past, step_each, write_atomic
 from arceus_runner.config import DOC_PATHS, TEST_PATHS, RepoChecks
-from arceus_runner.db import ACTIVE_STATES, REVIEW_UNDER_WAY, ReviewRequest, ReviewStore, Task
+from arceus_runner.db import ACTIVE_STATES, REVIEW_APPROVED, REVIEW_UNDER_WAY, ReviewRequest, ReviewStore, Task
 from arceus_runner.texts import ProjectNotesError, is_stop
 from arceus_runner.engine import ReportReview
 from arceus_runner.gitops import HOME_BRANCH, restore_workspace
@@ -855,9 +855,17 @@ class ReviewAgent(ReviewTexts, MergeWatch):
         outcomes = [self._mr_outcome(row, task, mr) for mr in result["mrs"] if mr["kind"] != "closed"]
         overall = "switched_off" if off else next((o for o in ORDER if o in outcomes), "nothing")
         self.d.comment_once(task, f"review:{row.id}", self._ticket_text(row, task, result, overall))
-        self.store.update_review(row.id, state="done", outcome=overall)
+        with self.store.transaction():
+            if overall in REVIEW_APPROVED:
+                tags = self.d.journal_approval_tags(task, row.id)
+            elif overall in ORDER:  # judged, and not every merge request approved
+                tags = self.d.journal_approval_withdrawn(task)
+            else:
+                tags = []
+            self.store.update_review(row.id, state="done", outcome=overall)
         self.events.emit("review_published", task_id=row.task_id, review=row.id, outcome=overall,
                          mrs={mr["url"]: self._mr_outcome(row, task, mr) for mr in result["mrs"]})
+        self.d.apply_tags_on(task, tags)
 
     # -- the fix loop: what has to change goes to the author, and its new commits are reviewed again ----------
 
