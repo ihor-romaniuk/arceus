@@ -42,6 +42,10 @@ RULE_FILES = ["**/CLAUDE.md", "**/AGENTS.md", ".claude/", "pyproject.toml", "**/
               "**/ruff.toml", "**/.importlinter", ".gitlab-ci.yml", "Makefile"]
 
 # Run on the server with the runner's interpreter. The agent-notes markers are setup.sh's NOTES_BEGIN and NOTES_END.
+# The clones are found as the runner's Cleanup._repos finds them: a folder with a .git folder or file, up to four
+# folders below the workspace (a group's subgroups nest them); never the workspace itself, which the runner makes a
+# git repository of its own, a dot-folder such as .arceus (reviews, run folders) or a symlink, which os.walk does not
+# follow.
 SERVER_READ = r'''
 import json, os, re, sqlite3, sys
 from pathlib import Path
@@ -67,10 +71,13 @@ if args["full"]:
     out["agent_notes"] = found.group(1) if found else None
     ws, out["clones"] = cfg.paths.workspace, []
     for root, dirs, _ in os.walk(ws):
-        if ".git" in dirs or Path(root).relative_to(ws).parts[1:]:
-            if ".git" in dirs:
-                out["clones"].append(str(Path(root).relative_to(ws)))
+        rel = Path(root).relative_to(ws)
+        if rel.parts and os.path.exists(os.path.join(root, ".git")):
+            out["clones"].append(rel.as_posix())
             dirs[:] = []
+        else:
+            dirs[:] = [d for d in dirs if not d.startswith(".")] if len(rel.parts) < 4 else []
+    out["clones"].sort()
 if args["since"]:
     db = sqlite3.connect(Path(cfg.paths.db).as_uri() + "?mode=ro", uri=True, timeout=30)
     db.row_factory = sqlite3.Row

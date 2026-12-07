@@ -99,8 +99,14 @@ def test_the_server_is_read_through_the_runners_config_and_nothing_is_written(tm
     (data / "config.yaml").write_text(yaml.safe_dump(raw))
     (data / "project-notes.md").write_text("notes")
     (data / "architect.md").write_text("look harder at tests")
-    for repo in ("app", "devbox/k3d"):
-        (home / "workspace" / repo / ".git").mkdir(parents=True)
+    # The workspace as the runner keeps it: a git repository of its own with the clones below, nested by subgroup,
+    # and its own dot-folders beside them.
+    ws = home / "workspace"
+    for repo in (".", "app", "devbox/k3d", "sub/inner/deep/repo", ".arceus/reviews/GH-1"):
+        (ws / repo / ".git").mkdir(parents=True)
+    (ws / "worktree").mkdir()
+    (ws / "worktree" / ".git").write_text("gitdir: /elsewhere/.git/worktrees/worktree\n")
+    (ws / "shortcut").symlink_to(ws / "app", target_is_directory=True)
     (home / ".claude").mkdir()
     (home / ".claude" / "CLAUDE.md").write_text("mine\n<!-- arceus:agent-notes:begin -->\nrules\n"
                                                "<!-- arceus:agent-notes:end -->\n")
@@ -122,7 +128,7 @@ def test_the_server_is_read_through_the_runners_config_and_nothing_is_written(tm
     assert got["files"]["project_notes"] == "notes"
     assert got["files"]["architect"] == "look harder at tests"
     assert got["agent_notes"] == "rules\n"
-    assert sorted(got["clones"]) == ["app", "devbox/k3d"]
+    assert got["clones"] == ["app", "devbox/k3d", "sub/inner/deep/repo", "worktree"]
     assert [t["task_id"] for t in got["tasks"]] == ["GH-1400"]
     assert coach.well_formed(got, {"since": "2026-11-01", "full": True})  # what the real read prints passes
 
