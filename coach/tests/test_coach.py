@@ -402,6 +402,16 @@ def test_level_kind_and_count_are_bounded():
     assert coach.check(collected(), [lesson(id=str(i)) for i in range(11)])
 
 
+@pytest.mark.parametrize("enforce", ["lint", "test", "review", "runner", "instruction", None])  # None: not given
+def test_enforce_when_given_is_one_of_the_five_ways_to_hold_a_lesson(enforce):
+    assert coach.check(collected(), [lesson(**({"enforce": enforce} if enforce else {}))]) == []
+
+
+def test_enforce_outside_the_five_is_refused():
+    assert coach.check(collected(), [lesson(enforce="banana")]) == [
+        "lesson 1 (waits): enforce is one of lint, test, review, runner, instruction"]
+
+
 def run_folder(tmp_path, data, lessons, rendered=True):
     coach.save_json(coach.HOME / "registry.json", {"projects": {"acme": {"ssh": "u@vm", "language": "en"}}})
     coach.save_json(tmp_path / "run" / "input.json", data)
@@ -504,6 +514,46 @@ def test_a_rejected_lesson_comes_back_only_with_a_merge_request_finished_after_t
                        [lesson()]) == []  # the same day, an hour later
     assert coach.check({**data, "earlier_lessons": [{**rejected, "decided": "2026-11-12T16:00:00+00:00"}]},
                        [lesson()])  # the same day, an hour earlier
+
+
+TAKEN = {"id": "waits", "title": "Waits", "level": "project", "at": "2026-11-05",  # as record keeps it
+         "decided": "2026-11-05T09:00:00+00:00", "run": "2026-11-04T10:00:00+00:00", "decision": "taken", "reason": "",
+         "evidence": ["acme/app!0"]}
+
+
+@pytest.mark.parametrize("enforce, held", [("lint", True), ("test", True), ("runner", True),
+                                           ("review", False), ("instruction", False), (None, False)])  # None: not given
+def test_a_review_lesson_taken_before_that_comes_back_is_held_only_by_a_check(enforce, held):
+    data = collected(earlier_lessons=[TAKEN])
+    errors = coach.check(data, [lesson(**({"enforce": enforce} if enforce else {}))])
+    assert errors == ([] if held else ["lesson 1 (waits): taken on 2026-11-05 and came back, so a sentence did not "
+                                       "hold it; enforce is lint, test or runner"])
+
+
+def test_a_review_lesson_taken_before_comes_back_only_with_a_merge_request_newer_than_its_decision():
+    reread = collected(earlier_lessons=[{**TAKEN, "at": "2026-11-20", "decided": "2026-11-20T09:00:00+00:00"}])
+    assert coach.check(reread, [lesson(enforce="lint")]) == [  # its merge requests closed before it was taken
+        "lesson 1 (waits): taken on 2026-11-20; it comes back only with a newer merge request"]
+    later = collected(earlier_lessons=[{**TAKEN, "at": "2026-11-12", "decided": "2026-11-12T09:00:00+00:00"}])
+    assert coach.check(later, [lesson(enforce="lint", evidence=[{"mr": "acme/app!1"}, {"mr": "acme/app!3"}])]) == []
+
+
+def test_only_a_review_lesson_taken_before_is_held_by_a_check_not_an_audit_one_or_another_decision():
+    data = collected(earlier_lessons=[TAKEN, {**TAKEN, "id": "later", "decision": "later"}])
+    audit = lesson(kind="audit", evidence=[{"file": "server:project_notes"}], enforce="instruction")
+    assert coach.check(data, [audit]) == []  # its change was not merged or was undone: a check would not mend that
+    assert coach.check(data, [lesson(id="later", enforce="instruction"), lesson(id="new", enforce="review")]) == []
+
+
+def test_a_review_lesson_taken_before_that_came_back_is_tagged_and_says_a_check_holds_it_now():
+    page = coach.report(collected(earlier_lessons=[TAKEN, {**TAKEN, "id": "stale"}]), [
+        lesson(enforce="lint"), lesson(id="new", enforce="lint"),
+        lesson(id="stale", kind="audit", evidence=[{"file": "server:project_notes"}], enforce="instruction")])
+    back, new, audit = page.split('<article class="lesson">')[1:]
+    assert '<span class="tag warn">принят ранее</span>' in back
+    assert ('<p class="note">Принят 2026-11-05, но повторился: текст правила не удержал, держим проверкой.</p>'
+            in back)
+    assert "принят ранее" not in new + audit and 'class="note"' not in new + audit
 
 
 def test_two_lessons_with_one_id_are_refused_and_one_lesson_gets_one_decision(tmp_path):

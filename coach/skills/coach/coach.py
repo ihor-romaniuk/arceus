@@ -445,9 +445,15 @@ def check(data: dict, lessons: list[dict]) -> list[str]:
     finished_on = {mr["ref"]: mr["finished"] for mr in data["mrs"]}
     rejected = {lesson["id"]: lesson.get("decided") or lesson["at"]
                 for lesson in data["earlier_lessons"] if lesson["decision"] == "rejected"}
+    taken = {lesson["id"]: lesson for lesson in data["earlier_lessons"] if lesson["decision"] == "taken"}
+
+    def newer(cited: set[str], than: str) -> bool:
+        return any(moment(finished_on[ref]) > moment(than) for ref in cited if ref in finished_on)
+
     ids = [lesson.get("id") for lesson in lessons]
     errors += [f"two lessons share the id {i}" for i in sorted({i for i in ids if i and ids.count(i) > 1})]
-    allowed = {"kind": ("review", "audit"), "level": ("project", "arceus")}
+    allowed = {"kind": ("review", "audit"), "level": ("project", "arceus"),
+               "enforce": ("lint", "test", "review", "runner", "instruction")}  # SKILL.md's order: cheapest first
     for i, lesson in enumerate(lessons, 1):
         where = f"lesson {i} ({lesson.get('id', '?')})"
         for field in ("id", "kind", "level", "title", "what", "target", "change", "evidence"):
@@ -455,6 +461,8 @@ def check(data: dict, lessons: list[dict]) -> list[str]:
                 errors.append(f"{where}: no {field}")
             elif field in allowed and lesson[field] not in allowed[field]:
                 errors.append(f"{where}: {field} is one of {', '.join(allowed[field])}")
+        if "enforce" in lesson and lesson["enforce"] not in allowed["enforce"]:  # optional: an audit may have none
+            errors.append(f"{where}: enforce is one of {', '.join(allowed['enforce'])}")
         cited, failed = set(), False
         for item in lesson.get("evidence") or []:
             if "mr" in item:
@@ -470,9 +478,17 @@ def check(data: dict, lessons: list[dict]) -> list[str]:
                 errors.append(f"{where}: {item} names nothing that was read")
         if lesson.get("kind") == "review" and len(cited) < 2 and not failed:
             errors.append(f"{where}: a review lesson needs two merge requests or a task that failed")
-        if lesson.get("id") in rejected and not any(
-                moment(finished_on[ref]) > moment(rejected[lesson["id"]]) for ref in cited if ref in finished_on):
+        if lesson.get("id") in rejected and not newer(cited, rejected[lesson["id"]]):
             errors.append(f"{where}: rejected on {rejected[lesson['id']]}; it comes back only with a newer merge request")
+        # A review lesson taken before is back only with a merge request newer than that: the sentence it became did
+        # not hold, so only a check holds it now. An audit lesson back means its change was not merged or was undone,
+        # which a check would not mend.
+        before = taken.get(lesson.get("id")) if lesson.get("kind") == "review" else None
+        if before and not newer(cited, before.get("decided") or before["at"]):
+            errors.append(f"{where}: taken on {before['at']}; it comes back only with a newer merge request")
+        elif before and lesson.get("enforce") not in ("lint", "test", "runner"):
+            errors.append(f"{where}: taken on {before['at']} and came back, so a sentence did not hold it; "
+                          "enforce is lint, test or runner")
     return errors
 
 
@@ -702,13 +718,18 @@ def report(data: dict, lessons: list[dict]) -> str:
                  f'<div class="server"><b>{esc(name)}</b> <span class="tag {"bad" if "unreachable" in s else "good"}">'
                  f'{"недоступен" if "unreachable" in s else "прочитан"}</span></div>' for name, s in servers) + "</div>"]
     earlier = {lesson["id"]: lesson for lesson in data["earlier_lessons"] if lesson["decision"] == "rejected"}
+    taken = {lesson["id"]: lesson["at"] for lesson in data["earlier_lessons"] if lesson["decision"] == "taken"}
     for i, lesson in enumerate(lessons, 1):
         rejected = earlier.get(lesson["id"])
+        back = taken.get(lesson["id"]) if lesson["kind"] == "review" else None  # check() holds it by a check
         tags = f'<span class="tag {lesson["level"]}">{LEVEL[lesson["level"]]}</span>'
         tags += '<span class="tag warn">аудит</span>' * (lesson["kind"] == "audit")
         tags += '<span class="tag bad">отклонён ранее</span>' * bool(rejected)
+        tags += '<span class="tag warn">принят ранее</span>' * bool(back)
         notes = [f'Отклонён {rejected["at"]}: {rejected["reason"] or "без причины"}. Повторился после этого.'] \
             if rejected else []
+        if back:
+            notes.append(f"Принят {back}, но повторился: текст правила не удержал, держим проверкой.")
         if lesson["level"] == "arceus":
             notes.append(checked_against(data))
         enforce = f' · {esc(lesson["enforce"])}' if lesson.get("enforce") else ""
