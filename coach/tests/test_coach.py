@@ -32,7 +32,7 @@ SERVER = {"code_host": {"url": "https://gitlab.example", "group": "acme", "proje
 def nothing_real(tmp_path, monkeypatch):
     monkeypatch.setattr(coach, "HOME", tmp_path / "home")
     monkeypatch.setattr(coach, "token", lambda: "token")
-    monkeypatch.setattr(coach.urllib.request, "urlopen", lambda *a, **k: pytest.fail("network"))
+    monkeypatch.setattr(coach.OPENER, "open", lambda *a, **k: pytest.fail("network"))  # GitLab.call's one way out
     monkeypatch.setattr(coach, "read_server", lambda *a: SERVER)
 
 
