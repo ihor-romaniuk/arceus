@@ -10,11 +10,12 @@ A Claude Code plugin for whoever runs projects on Arceus, used by hand from a la
 
 **Install.** Once per machine, in Claude Code: `/plugin marketplace add <this repository's URL>`, then `/plugin install coach@arceus`. Coach needs `ssh` to each project's server, `git` to the code host, `gh` signed in for the Arceus pull request, and a GitLab token with `api` scope, which coach sends only to an `https` address and never along a redirect: `GITLAB_TOKEN`, or once in the Keychain with `security add-generic-password -s coach-gitlab -a "$USER" -w`.
 
-**The registry.** `~/.config/coach/registry.json` (or `$COACH_HOME/registry.json`) names the projects by their server and language, and the Arceus checkout shared lessons go into. Coach keeps in the same file what it reviewed, where the next run starts and what was decided on each lesson.
+**The registry.** `~/.config/coach/registry.json` (or `$COACH_HOME/registry.json`) names the projects by their server and language, and the Arceus checkout shared lessons go into. Coach keeps in the same file what it reviewed, where the next run starts and what was decided on each lesson. A server's `ssh` is what `ssh` takes as its destination: `user@host`, `ssh://user@host:port` when the server listens on another port, or a `Host` alias from `~/.ssh/config`. `user@host:port` is refused: `ssh` would read it as port 22 of a host named `host:port`.
 
 ```json
 {"arceus": "~/Dev/arceus",
- "projects": {"omnis": {"ssh": "raccoon@omnis-arceus", "language": "en"}}}
+ "projects": {"omnis": {"ssh": "raccoon@omnis-arceus", "language": "en"},
+              "acme": {"ssh": "ssh://raccoon@acme-arceus:22834", "language": "en"}}}
 ```
 
 **Running it.** `/coach omnis` reviews the merge requests since the last run and audits the rules; `/coach omnis !190 !191` reviews those; `/coach review omnis` and `/coach audit omnis` do one half. In a project's chat the name can be left out. The skill's steps and what a lesson must hold are in [coach/skills/coach/SKILL.md](../coach/skills/coach/SKILL.md).

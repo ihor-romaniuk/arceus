@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("coach", ROOT / "coach" / "skills" / "coach" / "coach.py")
 coach = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(coach)
+READ_SERVER = coach.read_server  # nothing_real stands in for it; a test that follows an address to ssh puts it back
 
 SERVER = {"code_host": {"url": "https://gitlab.example", "group": "acme", "projects": [], "exclude_repos": [],
                         "include_subgroups": True},
@@ -237,6 +238,45 @@ def test_a_whole_answer_is_read():
             "tasks": [{"task_id": "GH-1", "state": "done", "summary": "s", "reason": None, "review_rounds": 0,
                        "ci_attempts": 0, "mr_urls": "[]", "updated_at": "2026-11-02"}]}
     assert coach.well_formed(full, {"since": "2026-11-01", "full": True})
+
+
+@pytest.mark.parametrize("address", ["ssh://raccoon@omnis-arceus:22834", "raccoon@omnis-arceus", "omnis-arceus",
+                                     "raccoon@2001:db8::22"])  # a port, a user, a Host alias, an IPv6 literal
+def test_the_registry_address_reaches_ssh_as_written_in_one_argument(monkeypatch, address):
+    sent = []
+    monkeypatch.setattr(coach, "read_server", READ_SERVER)
+    monkeypatch.setattr(coach.subprocess, "run", lambda argv, **k: (
+        sent.append(argv), subprocess.CompletedProcess(argv, 0, json.dumps(BASIC), ""))[1])
+    assert coach.project_server({"projects": {"omnis": {"ssh": address}}}, "omnis") == BASIC
+    assert sent[0][-2] == address  # the destination, whole, just before the command
+
+
+@pytest.mark.parametrize("address", ["raccoon@omnis-arceus:22834", "omnis-arceus:22834"])
+def test_a_port_after_a_colon_is_refused_with_the_form_ssh_takes_before_ssh_runs(tmp_path, monkeypatch, address):
+    coach.save_json(coach.HOME / "registry.json", {"projects": {"omnis": {"ssh": address}}})
+    monkeypatch.setattr(coach, "read_server", READ_SERVER)
+    monkeypatch.setattr(coach.subprocess, "run", lambda *a, **k: pytest.fail("ssh ran"))
+    with pytest.raises(SystemExit, match=f"write 'ssh://{address}' or a Host alias from ~/.ssh/config"):
+        coach.main(["collect", "omnis", "--out", str(tmp_path / "runs")])
+
+
+@pytest.mark.parametrize("entry", [{"language": "en"}, {"ssh": ""}, {"ssh": None}])
+def test_a_project_without_an_ssh_address_is_named_with_the_registry_not_a_key_error(tmp_path, entry):
+    coach.save_json(coach.HOME / "registry.json", {"projects": {"omnis": entry}})
+    with pytest.raises(SystemExit, match="coach: no ssh address for the project 'omnis' in .*registry.json"):
+        coach.main(["collect", "omnis", "--out", str(tmp_path / "runs")])
+
+
+def test_another_project_without_a_usable_address_is_recorded_unreachable_and_the_run_goes_on(tmp_path, monkeypatch):
+    coach.save_json(coach.HOME / "registry.json", {"projects": {
+        "acme": {"ssh": "u@vm"}, "beta": {"ssh": "u@beta:2222"}, "gamma": {"language": "en"}, "delta": {"ssh": "u@d"}}})
+    monkeypatch.setattr(coach, "GitLab", lambda url: FakeGitLab())
+    monkeypatch.setattr(coach, "sync_repos", lambda repos, name: {})
+    coach.main(["collect", "acme", "--out", str(tmp_path / "runs"), "--no-mrs"])
+    others = coach.load_json(next((tmp_path / "runs").iterdir()) / "input.json")["others"]
+    assert "write 'ssh://u@beta:2222'" in others["beta"]["unreachable"]
+    assert "no ssh address for the project 'gamma'" in others["gamma"]["unreachable"]
+    assert others["delta"] == SERVER
 
 
 def collected(**over):

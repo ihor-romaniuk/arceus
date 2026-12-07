@@ -255,13 +255,34 @@ def read_server(address: str, since: str | None, full: bool) -> dict:
     return ssh(address, SERVER_READ, {"since": since, "full": full})
 
 
+def address_of(name: str, project: dict) -> tuple[str, str]:
+    """A project's SSH address as the registry gives it, and what is wrong with it ("" when nothing). ssh takes the
+    address whole as its destination and reads a port only in ssh://user@host:port; user@host:port would be port 22
+    of a host named host:port."""
+    address, registry = project.get("ssh"), HOME / "registry.json"
+    if not isinstance(address, str) or not address:
+        return "", f"no ssh address for the project {name!r} in {registry}"
+    if re.fullmatch(r"(?:[^@:/]+@)?[^@:/]+:\d+", address):  # one colon: never an IPv6 literal
+        return address, (f"{address!r} of {name!r} in {registry}: ssh takes no port after a colon; "
+                         f"write 'ssh://{address}' or a Host alias from ~/.ssh/config")
+    return address, ""
+
+
 def project_server(registry: dict, name: str, since: str | None = None, full: bool = False) -> dict:
     """The project's own server, which coach cannot work without."""
-    address = project_of(registry, name)["ssh"]
+    address, wrong = address_of(name, project_of(registry, name))
+    if wrong:
+        sys.exit(f"coach: {wrong}")
     server = read_server(address, since, full)
     if "unreachable" in server:
         sys.exit(f"coach: {address} cannot be read: {server['unreachable']}")
     return server
+
+
+def other_server(name: str, project: dict) -> dict:
+    """Another project's server, which a run goes on without: one that cannot be read is recorded as such."""
+    address, wrong = address_of(name, project)
+    return {"unreachable": wrong} if wrong else read_server(address, None, False)
 
 
 
@@ -366,7 +387,7 @@ def cmd_collect(args) -> int:
             "collected_at": started, "first_run": first, "continues": not (named or args.no_mrs or args.since),
             "earlier_lessons": registry["lessons"].get(args.project, []), "server": server}
     with ThreadPoolExecutor(WORKERS) as pool:
-        others = {other: pool.submit(read_server, p["ssh"], None, False)
+        others = {other: pool.submit(other_server, other, p)
                   for other, p in registry["projects"].items() if other != args.project} if full else {}
         copies = pool.submit(sync_repos, repos, args.project) if full else None
         # A first run reads the whole history, also what a named run reviewed before it.
