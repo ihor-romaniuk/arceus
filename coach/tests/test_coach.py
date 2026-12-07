@@ -88,7 +88,9 @@ class FakeGitLab:
         return (self.commits if path.endswith("/commits") else self.discussions).get(iid, [])
 
 
-def test_the_server_is_read_through_the_runners_config_and_nothing_is_written(tmp_path):
+def server_copy(tmp_path, tasks: list[tuple]) -> tuple[Path, dict]:
+    """A server's home: the runner's config (the example one, its paths in the copy) with the project notes and the
+    architect's instructions it names, and a database holding these tasks."""
     home, data = tmp_path / "server", tmp_path / "server" / "arceus" / "data"
     data.mkdir(parents=True)
     raw = yaml.safe_load((ROOT / "config" / "config.example.yaml").read_text())
@@ -101,6 +103,25 @@ def test_the_server_is_read_through_the_runners_config_and_nothing_is_written(tm
     (data / "config.yaml").write_text(yaml.safe_dump(raw))
     (data / "project-notes.md").write_text("notes")
     (data / "architect.md").write_text("look harder at tests")
+    with sqlite3.connect(data / "runner.db") as db:
+        db.execute("CREATE TABLE tasks (task_id, state, summary, reason, review_rounds, ci_attempts, mr_urls,"
+                   " updated_at, question TEXT)")
+        db.executemany("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)", tasks)
+    return home, raw
+
+
+def read_copy(home: Path, read: dict) -> dict:
+    """What SERVER_READ prints on the server_copy at home, run as ssh runs it there."""
+    done = subprocess.run([sys.executable, "-", json.dumps(read)], input=coach.SERVER_READ, capture_output=True,
+                          text=True, check=True, env={**os.environ, "HOME": str(home),
+                                                      "ARCEUS_RUNNER_CONFIG": str(home / "arceus/data/config.yaml")})
+    return json.loads(done.stdout)
+
+
+def test_the_server_is_read_through_the_runners_config_and_nothing_is_written(tmp_path):
+    home, raw = server_copy(tmp_path, [
+        ("GH-1", "done", "s", None, 0, 0, "[]", "2026-10-01", None),
+        ("GH-1400", "failed", "s", "not one of this task's repositories", 3, 1, "[]", "2026-11-23", None)])
     # The workspace as the runner keeps it: a git repository of its own with the clones below, nested by subgroup,
     # and its own dot-folders beside them.
     ws = home / "workspace"
@@ -112,17 +133,8 @@ def test_the_server_is_read_through_the_runners_config_and_nothing_is_written(tm
     (home / ".claude").mkdir()
     (home / ".claude" / "CLAUDE.md").write_text("mine\n<!-- arceus:agent-notes:begin -->\nrules\n"
                                                "<!-- arceus:agent-notes:end -->\n")
-    with sqlite3.connect(data / "runner.db") as db:
-        db.execute("CREATE TABLE tasks (task_id, state, summary, reason, review_rounds, ci_attempts, mr_urls,"
-                   " updated_at)")
-        db.executemany("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?)",
-                       [("GH-1", "done", "s", None, 0, 0, "[]", "2026-10-01"),
-                        ("GH-1400", "failed", "s", "not one of this task's repositories", 3, 1, "[]", "2026-11-23")])
     before = sorted((p, p.stat().st_mtime_ns) for p in home.rglob("*"))
-    done = subprocess.run([sys.executable, "-", json.dumps({"since": "2026-11-01", "full": True})],
-                          input=coach.SERVER_READ, capture_output=True, text=True, check=True,
-                          env={**os.environ, "HOME": str(home), "ARCEUS_RUNNER_CONFIG": str(data / "config.yaml")})
-    got = json.loads(done.stdout)
+    got = read_copy(home, {"since": "2026-11-01", "full": True})
     assert sorted((p, p.stat().st_mtime_ns) for p in home.rglob("*")) == before
     assert got["code_host"]["exclude_repos"] == ["devbox/k3d"]
     assert got["key"] == raw["tracker"]["project"]
@@ -133,6 +145,32 @@ def test_the_server_is_read_through_the_runners_config_and_nothing_is_written(tm
     assert got["clones"] == ["app", "devbox/k3d", "sub/inner/deep/repo", "worktree"]
     assert [t["task_id"] for t in got["tasks"]] == ["GH-1400"]
     assert coach.well_formed(got, {"since": "2026-11-01", "full": True})  # what the real read prints passes
+
+
+def test_a_failed_or_waiting_task_carries_its_last_question_cut_to_its_words_with_every_flag_and_any_other_none(
+        tmp_path):
+    def asked(text, options=(), **flags):  # as Questions.ask stores it, with the flags given
+        return json.dumps({"id": "q", "text": text, "options": list(options), **flags})
+    long = "the reviewers wait for a check on Dev after the merge. " * 100  # 5500 characters, the flags after them
+    home, _ = server_copy(tmp_path, [
+        ("GH-2", "failed", "s", "no answer came", 1, 0, "[]", "2026-11-02", asked(long, blocked=False, review=True)),
+        ("GH-3", "needs_input", "s", None, 0, 0, "[]", "2026-11-03",
+         asked("Which database?", ["sqlite", "postgres"], blocked=True)),  # no review flag: a missing flag is false
+        ("GH-4", "needs_input", "s", None, 0, 0, "[]", "2026-11-04",
+         asked("Nothing to change.", blocked=False, review=False, no_change=True)),
+        ("GH-5", "done", "s", "merge requests merged", 2, 0, "[]", "2026-11-05", asked("An earlier round's.")),
+        ("GH-6", "failed", "s", "the agent stopped", 0, 0, "[]", "2026-11-06", None),
+        ("GH-7", "needs_input", "s", None, 0, 0, "[]", "2026-11-07", '{"id": "q", "text": "cut sho')])
+    got = read_copy(home, {"since": "2026-11-01", "full": False})
+    questions = {t["task_id"]: t["question"] for t in got["tasks"]}
+    assert questions == {
+        "GH-2": {"text": long[:4000], "options": [], "blocked": False, "review": True, "no_change": False},
+        "GH-3": {"text": "Which database?", "options": ["sqlite", "postgres"], "blocked": True, "review": False,
+                 "no_change": False},
+        "GH-4": {"text": "Nothing to change.", "options": [], "blocked": False, "review": False, "no_change": True},
+        "GH-5": None, "GH-6": None, "GH-7": None}
+    assert got["files"]["project_notes"] == "notes"  # a question that does not read leaves the rest of the read
+    assert coach.well_formed(got, {"since": "2026-11-01", "full": False})
 
 
 def test_an_unreachable_server_is_reported_not_raised(monkeypatch):
@@ -214,6 +252,11 @@ def test_a_first_full_run_reads_what_a_named_run_reviewed_before_it(tmp_path, mo
 
 
 BASIC = {"code_host": SERVER["code_host"], "bots": ["agent"], "key": "GH", "files": {"project_notes": None}}
+TASK = {"task_id": "GH-1", "state": "done", "summary": "s", "reason": None, "review_rounds": 0, "ci_attempts": 0,
+        "mr_urls": "[]", "updated_at": "2026-11-02", "question": None}
+WAITS = {**TASK, "task_id": "GH-2", "state": "needs_input",
+         "question": {"text": "Which database?", "options": ["sqlite"], "blocked": False, "review": False,
+                      "no_change": False}}
 
 
 @pytest.mark.parametrize("answer, read", [
@@ -222,6 +265,12 @@ BASIC = {"code_host": SERVER["code_host"], "bots": ["agent"], "key": "GH", "file
     ({**BASIC, "tasks": None}, {"since": "2026-11-01"}),
     ({**BASIC, "tasks": [{"state": "failed"}]}, {"since": "2026-11-01"}),
     ({**BASIC, "tasks": [{"task_id": "GH-1", "state": "failed"}]}, {"since": "2026-11-01"}),  # columns missing
+    ({**BASIC, "tasks": [{**WAITS, "question": {k: v for k, v in WAITS["question"].items() if k != "review"}}]},
+     {"since": "2026-11-01"}),  # a question without one of its flags
+    ({**BASIC, "tasks": [{**WAITS, "question": {**WAITS["question"], "text": None}}]},
+     {"since": "2026-11-01"}),  # a question without its words
+    ({**BASIC, "tasks": [{**WAITS, "question": {**WAITS["question"], "options": [1]}}]},
+     {"since": "2026-11-01"}),  # an option that is not words
     ({**BASIC, "bots": [None]}, {}),
     ({**BASIC, "code_host": {**BASIC["code_host"], "include_subgroups": "false"}}, {}),
     ({**BASIC, "code_host": {**BASIC["code_host"], "exclude_repos": [3]}}, {}),
@@ -236,8 +285,7 @@ def test_a_server_that_answers_less_than_it_was_asked_is_unreachable(monkeypatch
 def test_a_whole_answer_is_read():
     full = {**BASIC, "files": {"project_notes": "n", "architect": None, "qa": None, "secops": None},
             "agent_notes": None, "clones": [],
-            "tasks": [{"task_id": "GH-1", "state": "done", "summary": "s", "reason": None, "review_rounds": 0,
-                       "ci_attempts": 0, "mr_urls": "[]", "updated_at": "2026-11-02"}]}
+            "tasks": [TASK, WAITS]}  # a question, and none
     assert coach.well_formed(full, {"since": "2026-11-01", "full": True})
 
 

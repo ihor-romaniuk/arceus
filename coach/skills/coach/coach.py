@@ -34,9 +34,11 @@ RUNNER_PYTHON = "/opt/arceus-runner/venv/bin/python"  # setup.sh: RUNNER_OPT/ven
 MAX_LESSONS = 10
 WORKERS = 8
 HISTORY = "history"  # reviewed in a project's first run: never marked
-# The tasks columns SERVER_READ selects (schema.py: tasks), each with the types it may hold.
+# The tasks columns SERVER_READ selects (schema.py: tasks), each with the types it may hold; a question it reads, when
+# there is one, holds QUESTION_FIELDS and its options are words.
 TASK_COLUMNS = {"task_id": str, "state": str, "summary": str, "reason": (str, type(None)), "review_rounds": int,
-                "ci_attempts": int, "mr_urls": str, "updated_at": str}
+                "ci_attempts": int, "mr_urls": str, "updated_at": str, "question": (dict, type(None))}
+QUESTION_FIELDS = {"text": str, "options": list, "blocked": bool, "review": bool, "no_change": bool}
 # What a repository is checked out with; anything else is read on demand with `git show HEAD:<path>`.
 RULE_FILES = ["**/CLAUDE.md", "**/AGENTS.md", ".claude/", "pyproject.toml", "**/eslint.config.*", "**/.eslintrc*",
               "**/ruff.toml", "**/.importlinter", ".gitlab-ci.yml", "Makefile"]
@@ -45,7 +47,10 @@ RULE_FILES = ["**/CLAUDE.md", "**/AGENTS.md", ".claude/", "pyproject.toml", "**/
 # The clones are found as the runner's Cleanup._repos finds them: a folder with a .git folder or file, up to four
 # folders below the workspace (a group's subgroups nest them); never the workspace itself, which the runner makes a
 # git repository of its own, a dot-folder such as .arceus (reviews, run folders) or a symlink, which os.walk does not
-# follow.
+# follow. A task's question is the last one the runner put to a person for it (questions.py), and only a task that
+# failed or waits has one here: a finished task's is from a past round. Its words are cut to 4000 characters once the
+# JSON is read, never the JSON itself, which would lose the flags after them; a question that does not read is none,
+# so one bad row never makes the server unreadable.
 SERVER_READ = r'''
 import json, os, re, sqlite3, sys
 from pathlib import Path
@@ -78,11 +83,24 @@ if args["full"]:
         else:
             dirs[:] = [d for d in dirs if not d.startswith(".")] if len(rel.parts) < 4 else []
     out["clones"].sort()
+def question(task):
+    if task["state"] not in ("failed", "needs_input"):
+        return None
+    try:
+        q = json.loads(task["question"] or "null")
+    except ValueError:
+        return None
+    if not isinstance(q, dict):
+        return None
+    text, options = q.get("text"), q.get("options")
+    return {"text": text[:4000] if isinstance(text, str) else "",
+            "options": [o for o in options if isinstance(o, str)] if isinstance(options, list) else [],
+            **{flag: bool(q.get(flag)) for flag in ("blocked", "review", "no_change")}}
 if args["since"]:
     db = sqlite3.connect(Path(cfg.paths.db).as_uri() + "?mode=ro", uri=True, timeout=30)
     db.row_factory = sqlite3.Row
-    out["tasks"] = [dict(r) for r in db.execute(
-        "SELECT task_id, state, summary, reason, review_rounds, ci_attempts, mr_urls, updated_at FROM tasks"
+    out["tasks"] = [{**dict(r), "question": question(r)} for r in db.execute(
+        "SELECT task_id, state, summary, reason, review_rounds, ci_attempts, mr_urls, updated_at, question FROM tasks"
         " WHERE updated_at >= ? ORDER BY updated_at", (args["since"],))]
 print(json.dumps(out))
 '''
@@ -249,9 +267,15 @@ def well_formed(answer, args: dict) -> bool:
                   and isinstance(answer["agent_notes"], (str, type(None))) and names(answer.get("clones")))
     if shaped and args.get("since"):
         tasks = answer.get("tasks")
-        shaped = isinstance(tasks, list) and all(isinstance(task, dict) and set(task) == set(TASK_COLUMNS) and all(
-            isinstance(task[column], kinds) for column, kinds in TASK_COLUMNS.items()) for task in tasks)
+        shaped = isinstance(tasks, list) and all(typed(task, TASK_COLUMNS) and (task["question"] is None or (
+            typed(task["question"], QUESTION_FIELDS) and all(isinstance(o, str) for o in task["question"]["options"])))
+            for task in tasks)
     return shaped
+
+
+def typed(row, kinds: dict) -> bool:
+    """Whether a row has exactly these keys, each of its types."""
+    return isinstance(row, dict) and set(row) == set(kinds) and all(isinstance(row[k], t) for k, t in kinds.items())
 
 
 def names(value) -> bool:
