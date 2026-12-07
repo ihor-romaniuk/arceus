@@ -389,9 +389,11 @@ def cmd_collect(args) -> int:
     gitlab = GitLab(server["code_host"]["url"])
     repos = scope(gitlab, server)
     named = numbers(args.mrs or "")
-    # Only a run that read every merge request since the last one moves where the next one starts.
+    # Only a run that read every merge request since the last one moves where the next one starts. Whether it
+    # audited is kept apart from what it read: an empty `others` is also a registry with one project.
     data = {"project": args.project, "gitlab": gitlab.url, "language": project.get("language", "en"), "since": since,
-            "collected_at": started, "first_run": first, "continues": not (named or args.no_mrs or args.since),
+            "collected_at": started, "first_run": first, "audit": full,
+            "continues": not (named or args.no_mrs or args.since),
             "earlier_lessons": registry["lessons"].get(args.project, []), "server": server}
     with ThreadPoolExecutor(WORKERS) as pool:
         others = {other: pool.submit(other_server, other, p)
@@ -649,6 +651,19 @@ def diff_html(change: str) -> str:
                                for line in change.splitlines()) + "</pre>"
 
 
+def checked_against(data: dict) -> str:
+    """Against how many other projects an `arceus` lesson was checked, counted from what this run read of their
+    servers rather than said by the model. A run without the audit reads none, and a registry of one project has
+    none to read; the lesson keeps its level either way, only the note says it was checked against nothing."""
+    if not data["audit"]:
+        return "Запуск без аудита: другие проекты не читались, урок ни с чем не сверен."
+    if not data["others"]:
+        return "Других проектов в реестре нет: урок ни с чем не сверен."
+    down = [name for name, server in data["others"].items() if "unreachable" in server]
+    said = f"Других проектов в реестре: {len(data['others'])}, сверен с {len(data['others']) - len(down)}"
+    return said + (f"; {'недоступен' if len(down) == 1 else 'недоступны'}: {', '.join(down)}." if down else ".")
+
+
 def report(data: dict, lessons: list[dict]) -> str:
     servers = [(data["project"], data["server"]), *data["others"].items()]
     tiles = [("MR разобрано", len(data["mrs"])),
@@ -670,6 +685,8 @@ def report(data: dict, lessons: list[dict]) -> str:
         tags += '<span class="tag bad">отклонён ранее</span>' * bool(rejected)
         notes = [f'Отклонён {rejected["at"]}: {rejected["reason"] or "без причины"}. Повторился после этого.'] \
             if rejected else []
+        if lesson["level"] == "arceus":
+            notes.append(checked_against(data))
         enforce = f' · {esc(lesson["enforce"])}' if lesson.get("enforce") else ""
         parts += [f'<article class="lesson"><div class="head"><span class="muted">#{i}</span>'
                   f'<h3>{esc(lesson["title"])}</h3>{tags}</div><p>{esc(lesson["what"])}</p>',

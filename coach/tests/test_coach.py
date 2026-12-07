@@ -280,8 +280,19 @@ def test_another_project_without_a_usable_address_is_recorded_unreachable_and_th
     assert others["delta"] == SERVER
 
 
+def test_a_run_records_whether_it_audited_apart_from_the_other_projects_it_read(tmp_path, monkeypatch):
+    coach.save_json(coach.HOME / "registry.json", {"projects": {"acme": {"ssh": "u@vm"}, "beta": {"ssh": "u@b"}}})
+    monkeypatch.setattr(coach, "GitLab", lambda url: FakeGitLab())
+    monkeypatch.setattr(coach, "sync_repos", lambda repos, name: {})
+    coach.main(["collect", "acme", "--out", str(tmp_path / "audit"), "--no-mrs"])
+    coach.main(["collect", "acme", "--out", str(tmp_path / "review"), "--no-audit"])
+    audit, review = (coach.load_json(next((tmp_path / run).iterdir()) / "input.json") for run in ("audit", "review"))
+    assert (audit["audit"], audit["others"]) == (True, {"beta": SERVER})
+    assert (review["audit"], review["others"]) == (False, {})  # beta is in the registry, but was not read
+
+
 def collected(**over):
-    data = {"project": "acme", "language": "en", "since": "2026-11-01T00:00:00Z", "first_run": False,
+    data = {"project": "acme", "language": "en", "since": "2026-11-01T00:00:00Z", "first_run": False, "audit": True,
             "collected_at": "2026-11-30T10:00:00+00:00", "continues": True, "earlier_lessons": [], "repos": {},
             "others": {}, "server": SERVER,
             "gitlab": "https://gitlab.example",
@@ -358,6 +369,24 @@ def test_render_writes_the_report_and_the_questions(tmp_path):
     page = (folder / "report.html").read_text()
     assert "&lt;b&gt;add&lt;/b&gt;" in page and 'class="strip"' in page
     assert json.loads((folder / "decisions.json").read_text())["items"][0]["id"] == "l1"
+
+
+@pytest.mark.parametrize("audit, others, said", [
+    (True, {"beta": {"unreachable": "timed out"}, "gamma": SERVER, "delta": SERVER},
+     "Других проектов в реестре: 3, сверен с 2; недоступен: beta."),
+    (True, {"beta": {"unreachable": "timed out"}, "gamma": {"unreachable": "exit 255"}},
+     "Других проектов в реестре: 2, сверен с 0; недоступны: beta, gamma."),
+    (True, {"beta": SERVER}, "Других проектов в реестре: 1, сверен с 1."),
+    (True, {}, "Других проектов в реестре нет: урок ни с чем не сверен."),
+    (False, {}, "Запуск без аудита: другие проекты не читались, урок ни с чем не сверен."),
+], ids=["one-unreachable", "all-unreachable", "all-read", "none-in-the-registry", "no-audit"])
+def test_an_arceus_lesson_says_against_how_many_other_projects_it_was_checked_and_a_project_lesson_says_nothing(
+        audit, others, said):
+    page = coach.report(collected(audit=audit, others=others),
+                        [lesson(level="arceus", notes=["Conflicts with beta."]), lesson(id="mine")])
+    arceus, project = page.split('<article class="lesson">')[1:]
+    assert f'<p class="note">{said}</p><p class="note">Conflicts with beta.</p>' in arceus  # the model's notes after
+    assert 'class="note"' not in project
 
 
 def test_a_run_without_lessons_asks_nothing_and_still_records_where_it_stopped(tmp_path):

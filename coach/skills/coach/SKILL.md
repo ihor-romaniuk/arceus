@@ -42,7 +42,7 @@ No project named: take the registry project whose server's code host holds the c
               {"file": "omnis:frontend/CLAUDE.md", "quote": "the line that already says it"}],
  "target": "config/agent-notes.md", "enforce": "instruction",
  "change": "  context line\n+ added line\n- removed line",
- "notes": ["Checked against 3 of 4 other projects; project 5 unreachable."]}
+ "notes": ["Conflicts with acme's project notes, which let the agent fix the shared infra repository from any task."]}
 ```
 
 - `kind`: `review` (from merge requests or the server's tasks) or `audit` (a rule that is stale, duplicated or contradicted). When both point at one rule, write one lesson.
@@ -51,7 +51,7 @@ No project named: take the registry project whose server's code host holds the c
 - `level`: `project` (its repositories, its project notes) or `arceus` (every project: `config/agent-notes.md`, templates, the runner). A rule naming a repository, a domain or one stack is not `arceus`. When a stack or a group of projects fits better, say so in `notes`; do not invent that level.
 - `enforce`, cheapest first: `lint` or `test`, `review`, `runner`, `instruction`. Prefer a check to a sentence when the condition can be stated exactly.
 - `change` is the minimal diff of the target: lines starting `+` or `-`, the rest context. Editing an existing line beats adding one. For a `server:` target it is the text or command for a person: coach never writes to a server.
-- An `arceus` lesson is checked against `others`: a conflict or an unreadable server goes in `notes`.
+- An `arceus` lesson is checked against `others` when there are any: a conflict goes in `notes`. The report says by itself how many were read and which could not be, so `notes` does not; with none (one project in the registry, or `--no-audit`) the lesson keeps its level.
 - A rule in both the project and Arceus lives where everyone who needs it reads it. Developers read only the repositories, so a project rule they need stays there and the duplicate is noted as intended. Never remove a duplicate unasked.
 
 Which merge requests count: merged ones; closed ones for their technical reason; a closed duplicate or one replaced by a newer merge request gives no lesson unless a thread confirms one. A thread settled by a fix in code is a count, not a lesson; one where the reviewer agreed to drop the remark is nothing.
