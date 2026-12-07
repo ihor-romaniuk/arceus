@@ -2,6 +2,7 @@
 refuses, the registry, and where a mark may go. Nothing reaches a network or a real server."""
 from __future__ import annotations
 
+import datetime as dt
 import importlib.util
 import json
 import os
@@ -643,6 +644,158 @@ def test_the_report_shows_what_the_registry_kept_of_earlier_merge_requests_and_d
             '</a> · lead · 2026-09-30</cite></blockquote><div class="label">Куда</div>') in page
     assert '<div class="ends"><span>2026-10-01</span><span>2026-11-12</span></div>' in page
     assert page.count('<b style="left:') == 3  # !0 kept, !1 and !2 of this run
+
+
+def topic(**over):
+    return {"id": "keys", "title": "Ticket keys in code", "evidence": [{"mr": "acme/app!1", "note": 10}], **over}
+
+
+WATCHED = {**TAKEN, "id": "keys", "title": "Ticket keys in code", "level": None, "decided": None,
+           "decision": "watching"}  # as record keeps a watched topic, here one seen in !0
+
+
+def test_a_topic_seen_in_one_merge_request_is_watched_and_one_more_in_a_later_run_makes_it_a_lesson(tmp_path):
+    first = run_folder(tmp_path, collected(), [], rendered=False)
+    coach.save_json(first / "watch.json", [topic()])  # !1 with its note, and in no other merge request of the run
+    coach.main(["render", str(first)])
+    assert ('<div class="label">Наблюдаем</div><ul><li>Ticket keys in code · <a href="u1">acme/app!1</a></li></ul>'
+            in (first / "report.html").read_text())
+    assert not (first / "decisions.json").exists()  # nobody is asked about a watched topic
+    coach.main(["record", str(first)])
+    coach.main(["record", str(first)])  # the same run recorded again
+    [watched] = coach.load_registry()["lessons"]["acme"]
+    assert (watched["decision"], watched["level"], watched["run"]) == ("watching", None, "2026-11-30T10:00:00+00:00")
+    assert watched["evidence"] == [{"mr": "acme/app!1", "url": "u1", "finished": "2026-11-11", "quote": "b", "note": 10,
+                                    "author": "lead", "at": "2026-11-20T10:00:00Z"}]
+    assert coach.load_json(first / "recorded.json") == {"applied": [], "superseded": [], "watching": ["keys"]}
+
+    second = tmp_path / "second"  # a later run: only !3 is new, and the topic is in it
+    data = collected(collected_at="2026-12-07T10:00:00+00:00", earlier_lessons=coach.load_registry()["lessons"]["acme"],
+                     mrs=[{"ref": "acme/app!3", "project_id": 7, "iid": 3, "url": "u3", "title": "t", "state": "merged",
+                           "finished": "2026-12-04T10:00:00Z",
+                           "threads": [[{"id": 30, "author": "qa", "at": "2026-12-03T10:00:00Z", "body": "again"}]]}])
+    keys = lesson(id="keys", title="Ticket keys in code", evidence=[{"mr": "acme/app!3", "note": 30}])
+    assert coach.check(data, [keys]) == []  # its one merge request of this run and the one run 1 watched make two
+    coach.save_json(second / "input.json", data)
+    coach.save_json(second / "lessons.json", [keys])
+    coach.main(["render", str(second)])
+    assert ('<div class="label">Раньше</div><blockquote>b<cite><a href="u1">acme/app!1</a> · lead · 2026-11-20'
+            in (second / "report.html").read_text())
+    coach.main(["record", str(second), "--take", "1"])
+    [kept] = coach.load_registry()["lessons"]["acme"]
+    assert (kept["decision"], kept["level"]) == ("taken", "project")
+    assert [(item["mr"], item["note"]) for item in kept["evidence"]] == [("acme/app!1", 10), ("acme/app!3", 30)]
+
+
+@pytest.mark.parametrize("earlier, lessons, topics, error", [
+    ([], [], [topic(evidence=[{"mr": "acme/app!1", "note": 10}, {"mr": "acme/app!2"}])],
+     "topic 1 (keys): cites 2 merge requests; a topic is seen in one, two make a lesson"),
+    ([], [], [topic(evidence=[{"mr": "acme/app!4"}])], "topic 1 (keys): {'mr': 'acme/app!4'} was not collected"),
+    ([], [], [topic(evidence=[{"mr": "acme/app!1", "note": 99}])],
+     "topic 1 (keys): {'mr': 'acme/app!1', 'note': 99} was not collected"),
+    ([], [], [topic(evidence=[{"task": "GH-1400"}])],
+     "topic 1 (keys): {'task': 'GH-1400'} is not a merge request; a topic cites only merge requests"),
+    ([], [], [topic(title="")], "topic 1 (keys): no title"),
+    ([], [lesson(id="keys")], [topic()],
+     "topic 1 (keys): a lesson of this run has the same id; a topic is a lesson or watched, not both"),
+    ([{**TAKEN, "id": "keys", "decision": "later"}], [], [topic()],
+     "topic 1 (keys): later on 2026-11-05, so it is a lesson: write it in lessons.json, where the merge requests "
+     "earlier_lessons keeps for its id count toward two"),
+    ([WATCHED], [], [topic()],
+     "topic 1 (keys): came back; with acme/app!0, which earlier_lessons keeps for its id, it has two merge requests: "
+     "write it in lessons.json"),
+    ([], [], [topic(), topic(title="again")], "two topics share the id keys"),
+    ([], [], [topic(id=f"t{i}") for i in range(21)], "21 topics to watch, at most 20"),
+], ids=["two-merge-requests", "merge-request-not-collected", "note-not-collected", "not-a-merge-request", "no-title",
+        "a-lessons-id", "decided-earlier", "watched-and-back", "one-id-twice", "more-than-twenty"])
+def test_a_topic_to_watch_is_one_collected_merge_request_under_an_id_nothing_else_holds(
+        earlier, lessons, topics, error):
+    assert coach.check_watch(collected(earlier_lessons=earlier), lessons, topics) == [error]
+
+
+@pytest.mark.parametrize("earlier", [
+    [], [{**WATCHED, "evidence": [{"mr": "acme/app!1"}]}], [{**WATCHED, "id": "other"}]],
+    ids=["new", "watched-in-the-same-merge-request", "another-topic-watched"])
+def test_a_topic_in_one_collected_merge_request_passes_beside_the_lessons(earlier):
+    topics = [topic(evidence=[{"mr": "acme/app!1", "note": 10}, {"mr": "acme/app!1"}]),  # one merge request, twice
+              topic(id="naming", evidence=[{"mr": "acme/app!3"}])]
+    assert coach.check_watch(collected(earlier_lessons=earlier), [lesson()], topics) == []
+
+
+def test_render_lists_what_is_wrong_with_lessons_and_topics_together_and_writes_no_report(tmp_path):
+    folder = run_folder(tmp_path, collected(), [lesson(evidence=[{"mr": "acme/app!3"}])], rendered=False)
+    coach.save_json(folder / "watch.json", [topic(evidence=[{"mr": "acme/app!4"}])])
+    with pytest.raises(SystemExit) as stop:
+        coach.main(["render", str(folder)])
+    assert stop.value.code == ("coach: lessons.json and watch.json are not usable:\n  " + THIN +
+                               "\n  topic 1 (keys): {'mr': 'acme/app!4'} was not collected")
+    coach.save_json(folder / "lessons.json", [])  # a run without lessons checks its topics all the same
+    with pytest.raises(SystemExit, match="^coach: watch.json is not usable:\n  topic 1"):
+        coach.main(["render", str(folder)])
+    assert not (folder / "report.html").exists()
+
+
+def test_watched_topics_are_listed_in_the_report_and_asked_about_nowhere(tmp_path):
+    topics = [topic(title="Ticket <keys>"), topic(id="naming", title="Naming", evidence=[{"mr": "acme/app!3"}])]
+    folder = run_folder(tmp_path, collected(), [lesson()], rendered=False)
+    coach.save_json(folder / "watch.json", topics)
+    coach.main(["render", str(folder)])
+    assert ('<div class="label">Наблюдаем</div><ul><li>Ticket &lt;keys&gt; · <a href="u1">acme/app!1</a></li>'
+            '<li>Naming · <a href="u3">acme/app!3</a></li></ul>') in (folder / "report.html").read_text()
+    assert [item["id"] for item in coach.load_json(folder / "decisions.json")["items"]] == ["l1"]
+    assert coach.load_json(folder / "checked-watch.json") == topics  # what record keeps
+
+
+def test_record_refuses_topics_to_watch_changed_after_the_report(tmp_path):
+    folder = run_folder(tmp_path, collected(), [], rendered=False)
+    coach.save_json(folder / "watch.json", [topic()])
+    coach.main(["render", str(folder)])
+    before = (coach.HOME / "registry.json").read_text()
+    coach.save_json(folder / "watch.json", [topic(title="changed")])
+    with pytest.raises(SystemExit, match="watch.json changed after the report; render it again and ask again"):
+        coach.main(["record", str(folder)])
+    (folder / "watch.json").unlink()  # gone after the report is a change too
+    with pytest.raises(SystemExit, match="watch.json changed after the report"):
+        coach.main(["record", str(folder)])
+    assert (coach.HOME / "registry.json").read_text() == before and not (folder / "recorded.json").exists()
+
+
+def test_a_watched_topic_never_replaces_a_decision_or_a_later_runs_entry_and_a_decision_replaces_a_watch(tmp_path):
+    folder = run_folder(tmp_path, collected(), [lesson()], rendered=False)
+    coach.save_json(folder / "watch.json", [topic(), topic(id="naming", evidence=[{"mr": "acme/app!3"}])])
+    coach.main(["render", str(folder)])
+    # Since this run read the registry, an older run was decided on keys, and a later run watched naming and waits.
+    later = "2026-12-07T10:00:00+00:00"
+    decided = {**TAKEN, "id": "keys", "decision": "later", "run": "2026-11-29T10:00:00+00:00"}
+    naming = {**WATCHED, "id": "naming", "run": later}
+    coach.save_json(coach.HOME / "registry.json", {**coach.load_registry(), "lessons": {"acme": [
+        decided, naming, {**WATCHED, "id": "waits", "run": later}]}})
+    coach.main(["record", str(folder), "--take", "1"])
+    kept = {entry["id"]: entry for entry in coach.load_registry()["lessons"]["acme"]}
+    assert (kept["keys"], kept["naming"]) == (decided, naming)
+    assert kept["waits"]["decision"] == "taken"  # watching is no decision a later run made
+    assert [item["mr"] for item in kept["waits"]["evidence"]] == ["acme/app!0", "acme/app!1", "acme/app!2"]
+    assert coach.load_json(folder / "recorded.json") == {
+        "applied": [{"number": 1, "id": "waits", "decision": "taken"}], "superseded": []}
+
+
+def days_before(days: int) -> str:
+    """That many days before collected()'s run."""
+    return (dt.datetime.fromisoformat(collected()["collected_at"]) - dt.timedelta(days=days)).isoformat()
+
+
+def test_a_watched_topic_unseen_for_more_than_180_days_of_the_runs_time_is_forgotten_and_a_decided_one_never(tmp_path):
+    def entry(id, decision, *days):
+        return {**WATCHED, "id": id, "decision": decision, "evidence": [
+            {**WATCHED["evidence"][0], "mr": f"acme/app!{d}", "finished": days_before(d)} for d in days]}
+    folder = run_folder(tmp_path, collected(), [])  # collected 2026-11-30T10:00; by today's clock fresh is past 180
+    coach.save_json(coach.HOME / "registry.json", {**coach.load_registry(), "lessons": {"acme": [
+        entry("stale", "watching", 181), entry("fresh", "watching", 400, 179),  # its last merge request counts
+        entry("later", "later", 400), entry("rejected", "rejected", 400), entry("taken", "taken", 400)]}})
+    coach.main(["record", str(folder)])
+    assert [entry["id"] for entry in coach.load_registry()["lessons"]["acme"]] == [
+        "fresh", "later", "rejected", "taken"]
+    assert coach.load_json(folder / "recorded.json") == {"applied": [], "superseded": [], "dropped": ["stale"]}
 
 
 def test_two_lessons_with_one_id_are_refused_and_one_lesson_gets_one_decision(tmp_path):

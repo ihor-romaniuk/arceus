@@ -7,8 +7,9 @@ A project is known by the SSH address of its Arceus server and the language of i
 own config.yaml, read on the server by the runner's own loader, so the two never disagree. The server is only read:
 the snippet opens the database read-only and writes nothing. The registry (~/.config/coach/registry.json, or
 $COACH_HOME) keeps which merge requests were reviewed, where the next run starts, what was decided on each lesson and
-the merge requests each lesson cited over the runs, with what the report quoted of them. Standard library only: the
-plugin runs on a laptop without the runner installed.
+the merge requests each lesson cited over the runs, with what the report quoted of them. A review topic seen in one
+merge request is kept there too, as watched, until a later run sees it again and it is a lesson, or for WATCH_DAYS
+after its last merge request. Standard library only: the plugin runs on a laptop without the runner installed.
 """
 from __future__ import annotations
 
@@ -33,6 +34,8 @@ HOME = Path(os.environ.get("COACH_HOME", Path.home() / ".config" / "coach"))
 CACHE = Path(os.environ.get("COACH_CACHE", Path.home() / ".cache" / "coach"))
 RUNNER_PYTHON = "/opt/arceus-runner/venv/bin/python"  # setup.sh: RUNNER_OPT/venv
 MAX_LESSONS = 10
+MAX_WATCHED = 20  # topics seen in one merge request, which nobody is asked about
+WATCH_DAYS = 180  # a watched topic whose last merge request finished longer before the run is forgotten
 WORKERS = 8
 HISTORY = "history"  # reviewed in a project's first run: never marked
 # The tasks columns SERVER_READ selects (schema.py: tasks), each with the types it may hold; a question it reads, when
@@ -466,6 +469,15 @@ def evidence_to_keep(data: dict, lesson: dict, entry: dict) -> list[dict]:
                   key=lambda item: (item.get("finished", ""), item["mr"], item.get("note", 0)))
 
 
+def forgotten(entry: dict, collected_at: str) -> bool:
+    """Whether a registry entry is a watched topic whose last merge request finished more than WATCH_DAYS before the
+    run collected at `collected_at`, by the run's time, not this machine's. An entry a person decided on stays."""
+    if entry.get("decision") != "watching":
+        return False
+    last = max((moment(item["finished"]) for item in kept_evidence(entry) if item.get("finished")), default=None)
+    return last is not None and moment(collected_at) - last > dt.timedelta(days=WATCH_DAYS)
+
+
 def check(data: dict, lessons: list[dict]) -> list[str]:
     """What is wrong with the model's lessons, judged against what was collected."""
     errors = [f"{len(lessons)} lessons, at most {MAX_LESSONS}"] if len(lessons) > MAX_LESSONS else []
@@ -527,6 +539,42 @@ def check(data: dict, lessons: list[dict]) -> list[str]:
     return errors
 
 
+def check_watch(data: dict, lessons: list[dict], topics: list[dict]) -> list[str]:
+    """What is wrong with the topics the model watches: review topics seen in one merge request of this run that are
+    no lesson. A topic is a lesson once a person decided on its id, or once its merge request and those earlier_lessons
+    keeps for its id make two; it is never both in one run."""
+    errors = [f"{len(topics)} topics to watch, at most {MAX_WATCHED}"] if len(topics) > MAX_WATCHED else []
+    notes = {mr["ref"]: {note["id"] for thread in mr["threads"] for note in thread} for mr in data["mrs"]}
+    earlier = {entry["id"]: entry for entry in data["earlier_lessons"]}
+    lesson_ids = {lesson.get("id") for lesson in lessons}
+    ids = [topic.get("id") for topic in topics]
+    errors += [f"two topics share the id {i}" for i in sorted({i for i in ids if i and ids.count(i) > 1})]
+    for i, topic in enumerate(topics, 1):
+        where = f"topic {i} ({topic.get('id', '?')})"
+        errors += [f"{where}: no {field}" for field in ("id", "title", "evidence") if not topic.get(field)]
+        cited = set()
+        for item in topic.get("evidence") or []:
+            if not (isinstance(item, dict) and "mr" in item and set(item) <= {"mr", "note"}):
+                errors.append(f"{where}: {item} is not a merge request; a topic cites only merge requests")
+                continue
+            if item["mr"] not in notes or ("note" in item and item["note"] not in notes[item["mr"]]):
+                errors.append(f"{where}: {item} was not collected")
+            cited.add(item["mr"])
+        if len(cited) > 1:
+            errors.append(f"{where}: cites {len(cited)} merge requests; a topic is seen in one, two make a lesson")
+        entry = earlier.get(topic.get("id"))
+        before = {item["mr"] for item in kept_evidence(entry)} if entry else set()
+        if topic.get("id") and topic["id"] in lesson_ids:
+            errors.append(f"{where}: a lesson of this run has the same id; a topic is a lesson or watched, not both")
+        elif entry and entry["decision"] != "watching":
+            errors.append(f"{where}: {entry['decision']} on {entry['at']}, so it is a lesson: write it in "
+                          "lessons.json, where the merge requests earlier_lessons keeps for its id count toward two")
+        elif len(cited) == 1 and len(cited | before) >= 2:
+            errors.append(f"{where}: came back; with {', '.join(sorted(before - cited))}, which earlier_lessons keeps "
+                          "for its id, it has two merge requests: write it in lessons.json")
+    return errors
+
+
 def exists(data: dict, file: str) -> bool:
     """`<repo>:<path>` in a copied repository, or `server:<name>` among the server's files."""
     repo, _, path = file.partition(":")
@@ -538,28 +586,39 @@ def exists(data: dict, file: str) -> bool:
                                          capture_output=True).returncode == 0
 
 
-def load_lessons(folder: Path) -> tuple[dict, list[dict]]:
+def load_optional(path: Path) -> list:
+    """A list the model may leave out: a missing file is none."""
+    return load_json(path) if path.exists() else []
+
+
+def load_lessons(folder: Path) -> tuple[dict, list[dict], list[dict]]:
+    """The run's input, its lessons and the topics it watches, each checked against what was collected."""
     data, lessons = load_json(folder / "input.json"), load_json(folder / "lessons.json")
-    errors = check(data, lessons)
-    if errors:
-        sys.exit("coach: lessons.json is not usable:\n  " + "\n  ".join(errors))
-    return data, lessons
+    topics = load_optional(folder / "watch.json")
+    wrong = {"lessons.json": check(data, lessons), "watch.json": check_watch(data, lessons, topics)}
+    files = [name for name, errors in wrong.items() if errors]
+    if files:
+        sys.exit(f"coach: {' and '.join(files)} {'are' if len(files) > 1 else 'is'} not usable:\n  "
+                 + "\n  ".join(wrong["lessons.json"] + wrong["watch.json"]))
+    return data, lessons, topics
 
 
 def cmd_render(args) -> int:
     folder = Path(args.dir)
-    data, lessons = load_lessons(folder)
-    write_atomic(folder / "report.html", report(data, lessons))
+    data, lessons, topics = load_lessons(folder)
+    write_atomic(folder / "report.html", report(data, lessons, topics))
     save_json(folder / "checked.json", lessons)  # what record reads: the cache may move on before the answer
+    save_json(folder / "checked-watch.json", topics)
+    watched = f", {len(topics)} topics watched" if topics else ""
     if not lessons:
-        print(f"no lessons -> {folder / 'report.html'}; record {folder} to finish the run")
+        print(f"no lessons{watched} -> {folder / 'report.html'}; record {folder} to finish the run")
         return 0
     save_json(folder / "decisions.json", {
         "title": f"Coach · {data['project']}",
         "items": [{"id": f"l{i}", "title": f"#{i} {lesson['title']}", "detail": lesson["what"][:300],
                    "options": ["Берём", "Не берём", "Позже"], "recommended": "Берём", "comment": True}
                   for i, lesson in enumerate(lessons, 1)]})
-    print(f"{len(lessons)} lessons -> {folder / 'report.html'}")
+    print(f"{len(lessons)} lessons{watched} -> {folder / 'report.html'}")
     return 0
 
 
@@ -568,7 +627,9 @@ def cmd_record(args) -> int:
     data = load_json(folder / "input.json")
     if not (folder / "checked.json").exists() or load_json(folder / "lessons.json") != load_json(folder / "checked.json"):
         sys.exit("coach: lessons.json changed after the report; render it again and ask again")
-    lessons = load_json(folder / "checked.json")
+    if load_optional(folder / "watch.json") != load_optional(folder / "checked-watch.json"):
+        sys.exit("coach: watch.json changed after the report; render it again and ask again")
+    lessons, topics = load_json(folder / "checked.json"), load_optional(folder / "checked-watch.json")
     name, today = data["project"], dt.date.today().isoformat()
     decided = [(n, "taken", "") for n in args.take] + [(n, "later", "") for n in args.later]
     decided += [(n.partition("=")[0], "rejected", n.partition("=")[2].strip()) for n in args.reject]
@@ -588,14 +649,31 @@ def cmd_record(args) -> int:
     applied, superseded = [], []
     for number, decision, reason in decided:
         lesson = lessons[int(number) - 1]
-        if kept.get(lesson["id"], {}).get("run", "") > data["collected_at"]:
-            superseded.append(number)  # a later run's decision on the same lesson stands
+        entry = kept.get(lesson["id"], {})
+        if entry.get("decision") != "watching" and entry.get("run", "") > data["collected_at"]:
+            superseded.append(number)  # a later run's decision on the same lesson stands; watching it is none
             continue
         applied.append({"number": int(number), "id": lesson["id"], "decision": decision})
         kept[lesson["id"]] = {"id": lesson["id"], "title": lesson["title"], "level": lesson["level"], "at": today,
                               "decided": decided_at,
                               "run": data["collected_at"], "decision": decision, "reason": reason,
-                              "evidence": evidence_to_keep(data, lesson, kept.get(lesson["id"], {}))}
+                              "evidence": evidence_to_keep(data, lesson, entry)}
+    # A watched topic is kept without asking anyone, with the merge requests an earlier run watched it in. It never
+    # replaces a person's decision on its id or a later run's entry: the registry may hold either only since this run
+    # read it.
+    watching = []
+    for topic in topics:
+        entry = kept.get(topic["id"], {})
+        if entry.get("decision", "watching") != "watching" or entry.get("run", "") > data["collected_at"]:
+            continue
+        watching.append(topic["id"])
+        kept[topic["id"]] = {"id": topic["id"], "title": topic["title"], "level": None, "at": today, "decided": None,
+                             "run": data["collected_at"], "decision": "watching", "reason": "",
+                             "evidence": evidence_to_keep(data, topic, entry)}
+    dropped = sorted(i for i, entry in kept.items() if forgotten(entry, data["collected_at"]))
+    for i in dropped:
+        del kept[i]
+    watching = [i for i in watching if i in kept]
     registry["lessons"][name] = list(kept.values())
     reviewed = registry["reviewed"].setdefault(name, {})
     for mr in data["mrs"]:
@@ -604,10 +682,14 @@ def cmd_record(args) -> int:
     if data["continues"]:
         registry["cursor"][name] = max(registry["cursor"].get(name, ""), data["collected_at"])
     save_json(HOME / "registry.json", registry)
-    save_json(folder / "recorded.json", {"applied": applied, "superseded": superseded})
+    topics_kept = {key: ids for key, ids in (("watching", watching), ("dropped", dropped)) if ids}
+    save_json(folder / "recorded.json", {"applied": applied, "superseded": superseded, **topics_kept})
     taken = [str(a["number"]) for a in applied if a["decision"] == "taken"]
+    said = [f"decided later by a newer run: {', '.join(superseded)}"] * bool(superseded)
+    said += [f"topics watched: {len(watching)}"] * bool(watching)
+    said += [f"forgotten, unseen for {WATCH_DAYS} days: {', '.join(dropped)}"] * bool(dropped)
     print(f"recorded for {name}: {len(applied)} decisions, {len(data['mrs'])} merge requests; to make: "
-          f"{', '.join(taken) or 'none'}" + (f"; decided later by a newer run: {', '.join(superseded)}" if superseded else ""))
+          f"{', '.join(taken) or 'none'}" + "".join(f"; {part}" for part in said))
     return 0
 
 
@@ -748,7 +830,15 @@ def checked_against(data: dict) -> str:
     return said + (f"; {'недоступен' if len(down) == 1 else 'недоступны'}: {', '.join(down)}." if down else ".")
 
 
-def report(data: dict, lessons: list[dict]) -> str:
+def watched_html(data: dict, topics: list[dict]) -> str:
+    """The topics this run watches, by title and the one merge request each was seen in; nobody decides on them."""
+    links = {mr["ref"]: mr["url"] for mr in data["mrs"]}
+    items = "".join(f'<li>{esc(topic["title"])} · <a href="{esc(links[ref])}">{esc(ref)}</a></li>'
+                    for topic in topics for ref in [topic["evidence"][0]["mr"]])
+    return f'<div class="label">Наблюдаем</div><ul>{items}</ul>' if topics else ""
+
+
+def report(data: dict, lessons: list[dict], topics: list[dict] | None = None) -> str:
     servers = [(data["project"], data["server"]), *data["others"].items()]
     tiles = [("MR разобрано", len(data["mrs"])),
              ("Уроки для проекта", sum(lesson["level"] == "project" for lesson in lessons)),
@@ -790,6 +880,7 @@ def report(data: dict, lessons: list[dict]) -> str:
                   diff_html(lesson["change"]),
                   "".join(f'<p class="note">{esc(note)}</p>' for note in notes + lesson.get("notes", [])),
                   "</article>"]
+    parts.append(watched_html(data, topics or []))
     return (f'<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" '
             f'content="width=device-width, initial-scale=1"><title>Coach · {esc(data["project"])}</title>'
             f'<style>{CSS}</style></head><body><main>{"".join(parts)}</main></body></html>')
@@ -811,10 +902,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-mrs", action="store_true", help="the audit only")
     p.add_argument("--no-audit", action="store_true", help="the merge requests only")
     p.set_defaults(fn=cmd_collect)
-    p = sub.add_parser("render", help="check DIR/lessons.json and write report.html and decisions.json")
+    p = sub.add_parser("render", help="check DIR/lessons.json and DIR/watch.json and write report.html and "
+                                      "decisions.json")
     p.add_argument("dir")
     p.set_defaults(fn=cmd_render)
-    p = sub.add_parser("record", help="keep the person's decisions and the reviewed merge requests")
+    p = sub.add_parser("record", help="keep the person's decisions, the watched topics and the reviewed merge "
+                                      "requests")
     p.add_argument("dir")
     p.add_argument("--take", type=numbers, default=[], help="lesson numbers taken: 1,3")
     p.add_argument("--later", type=numbers, default=[], help="lesson numbers left for later")
