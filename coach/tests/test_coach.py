@@ -26,11 +26,12 @@ SERVER = {"tracker_url": "https://tracker.example",
           "bots": ["agent"], "key": "GH", "files": {"project_notes": "notes", "qa": None}, "agent_notes": None,
           # As the runner lists them for its agent: subgroups in, exclude_repos already out.
           "repos": [{"id": 7, "path": "app", "relative_path": "app", "default_branch": "main",
-                     "http_url": "https://gitlab.example/acme/app.git"},
+                     "path_with_namespace": "acme/app", "ssh_url": "ssh://git@ssh.gitlab.example:2222/acme/app.git"},
                     {"id": 8, "path": "infra", "relative_path": "infra", "default_branch": "main",
-                     "http_url": "https://gitlab.example/acme/infra.git"},
+                     "path_with_namespace": "acme/infra", "ssh_url": "ssh://git@ssh.gitlab.example:2222/acme/infra.git"},
                     {"id": 9, "path": "web", "relative_path": "nested/web", "default_branch": "main",
-                     "http_url": "https://gitlab.example/acme/nested/web.git"}],
+                     "path_with_namespace": "acme/nested/web",
+                     "ssh_url": "ssh://git@ssh.gitlab.example:2222/acme/nested/web.git"}],
           "tasks": [{"task_id": "GH-1400", "state": "failed", "reason": "not one of this task's repositories",
                      "question": None},
                     {"task_id": "GH-1401", "state": "done", "reason": "merge requests merged", "question": None}]}
@@ -115,10 +116,11 @@ def test_the_server_is_read_through_the_runners_config_and_nothing_is_written(tm
                                                "<!-- arceus:agent-notes:end -->\n")
     with sqlite3.connect(data / "runner.db") as db:
         db.execute("CREATE TABLE tasks (task_id, state, summary, reason, review_rounds, ci_attempts, mr_urls,"
-                   " updated_at)")
-        db.executemany("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?)",
-                       [("GH-1", "done", "s", None, 0, 0, "[]", "2026-10-01"),
-                        ("GH-1400", "failed", "s", "not one of this task's repositories", 3, 1, "[]", "2026-11-23")])
+                   " updated_at, question_id)")
+        db.executemany("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)",
+                       [("GH-1", "done", "s", None, 0, 0, "[]", "2026-10-01", None),
+                        ("GH-1400", "failed", "s", "not one of this task's repositories", 3, 1, "[]", "2026-11-23",
+                         None)])
     before = sorted((p, p.stat().st_mtime_ns) for p in home.rglob("*"))
     done = subprocess.run([sys.executable, "-", json.dumps({"since": "2026-11-01", "full": True})],
                           input=coach.SERVER_READ, capture_output=True, text=True, check=True,
@@ -165,7 +167,8 @@ def test_merge_requests_and_the_audit_take_the_repositories_the_runners_agent_ge
     repos = coach.scope(server)
     assert sorted(repos) == ["app", "nested/web"]
     assert repos["nested/web"] == {"id": 9, "path": "web", "path_with_namespace": "acme/nested/web",
-                                   "default_branch": "main", "ssh_url_to_repo": "git@gitlab.example:acme/nested/web.git"}
+                                   "default_branch": "main",  # GitLab's own SSH address, its host and port kept
+                                   "ssh_url_to_repo": "ssh://git@ssh.gitlab.example:2222/acme/nested/web.git"}
     got = coach.collect_mrs(gitlab, server, repos, set(), [], "2026-11-30T10:00:00+00:00")
     assert [m["ref"] for m in got] == ["acme/app!1"]  # never a discussion of a repository the agent does not get
     assert ("projects/8/merge_requests", {"updated_after": "2026-11-30T10:00:00+00:00"}) not in gitlab.read
@@ -229,7 +232,8 @@ BASIC = {"tracker_url": "", "code_host": SERVER["code_host"], "bots": ["agent"],
     ({**BASIC, "agent_notes": None, "clones": []}, {"full": True}),  # the roles' instructions missing
     ({**BASIC, "tracker_url": None}, {}),
     (BASIC, {"repos": True}),  # neither the repositories nor why they are missing
-    ({**BASIC, "repos": [{"id": 7, "path": "app", "relative_path": "app"}]}, {"repos": True}),  # no address
+    ({**BASIC, "repos": [{"id": 7, "path": "app", "relative_path": "app", "path_with_namespace": "acme/app"}]},
+     {"repos": True}),  # no SSH address
 ])
 def test_a_server_that_answers_less_than_it_was_asked_is_unreachable(monkeypatch, answer, read):
     printed = json.dumps(answer)
@@ -472,7 +476,13 @@ def secrets(cfg):
     if __FAIL__:
         raise config.ConfigError(["code_host.token_env: GITLAB_TOKEN is not set"])
     return None
+class Client:
+    def get_json(self, path):
+        repo_id = int(path.rsplit("/", 1)[1])
+        rel = dict(REPOS)[repo_id]
+        return {"path_with_namespace": f"acme/{rel}", "ssh_url_to_repo": f"ssh://git@ssh.example:2222/acme/{rel}.git"}
 class Host:
+    client = Client()
     def repos(self):
         return [integrations.Repo(id=i, path=rel.rsplit("/", 1)[-1], relative_path=rel, default_branch="main",
                                   archived=False, http_url=f"https://gitlab.example/acme/{rel}.git") for i, rel in REPOS]
@@ -500,11 +510,16 @@ def server_home(tmp_path, with_question=True):
     question = ", question" if with_question else ""
     with sqlite3.connect(data / "runner.db") as db:
         db.execute(f"CREATE TABLE tasks (task_id, state, summary, reason, review_rounds, ci_attempts, mr_urls,"
-                   f" updated_at{question})")
-        rows = [("GH-2", "needs_input", "s", None, 1, 0, "[]", "2026-11-20",
+                   f" updated_at, question_id{question})")
+        rows = [("GH-2", "needs_input", "s", None, 1, 0, "[]", "2026-11-20", "q1",
                  json.dumps({"id": "q1", "text": "Which branch? " + "x" * 5000, "options": ["main"]})),
-                ("GH-3", "failed", "s", "review asked a person", 2, 0, "[]", "2026-11-21", "not json"),
-                ("GH-4", "failed", "s", None, 0, 0, "[]", "2026-11-22", None)]
+                # Answered, then failed: the runner cleared question_id and kept the old words.
+                ("GH-3", "failed", "s", "review asked a person", 2, 0, "[]", "2026-11-21", None,
+                 json.dumps({"id": "q0", "text": "An answered question"})),
+                # Waiting on a newer question than the words kept.
+                ("GH-5", "needs_input", "s", None, 0, 0, "[]", "2026-11-22", "q2",
+                 json.dumps({"id": "q1", "text": "An earlier question"})),
+                ("GH-4", "needs_input", "s", None, 0, 0, "[]", "2026-11-22", "q3", "not json")]
         if not with_question:
             rows = [row[:-1] for row in rows]
         db.executemany(f"INSERT INTO tasks VALUES ({', '.join('?' * len(rows[0]))})", rows)
@@ -531,6 +546,7 @@ def test_the_server_lists_the_repositories_its_agent_gets_and_the_workspace_root
     assert [r["relative_path"] for r in got["repos"]] == ["app", "openedx/frontend-app-authoring"]
     assert sorted(got["clones"]) == ["app", "openedx/frontend-app-authoring"]
     assert sorted(coach.scope(got)) == ["app", "openedx/frontend-app-authoring"]
+    assert coach.scope(got)["app"]["ssh_url_to_repo"] == "ssh://git@ssh.example:2222/acme/app.git"
 
 
 def test_a_failed_repository_listing_is_its_own_answer_not_an_empty_scope(tmp_path):
@@ -546,7 +562,9 @@ def test_a_tasks_question_is_read_as_its_words_cut_to_the_limit_and_an_old_datab
     tasks = {t["task_id"]: t for t in read_for_real(tmp_path, home, data)["tasks"]}
     assert tasks["GH-2"]["question"].startswith("Which branch? ")
     assert len(tasks["GH-2"]["question"]) == coach.QUESTION_LIMIT
-    assert tasks["GH-3"]["question"] == "not json" and tasks["GH-4"]["question"] is None
+    assert tasks["GH-3"]["question"] is None and tasks["GH-3"]["reason"] == "review asked a person"
+    assert tasks["GH-5"]["question"] is None and tasks["GH-4"]["question"] is None
+    assert "question_id" not in tasks["GH-2"]
     older = tmp_path / "older"
     home, data = server_home(older, with_question=False)
     assert all(t["question"] is None for t in read_for_real(older, home, data)["tasks"])
@@ -619,6 +637,9 @@ def test_merge_requests_from_a_file_need_no_token_and_say_where_they_came_from(t
     ([{**file_mrs()[0], "ref": "other/app!1"}], "not in a repository of the project"),
     ([{**file_mrs()[0], "state": "opened"}], "only finished merge requests"),
     ([{**file_mrs()[0], "threads": [[{"id": "10"}]]}], "a note needs id, author, at and body"),
+    ([{**file_mrs()[0], "ref": "acme/app!oops"}], "merge request 1: ref: 'acme/app!oops' is not"),
+    ([file_mrs()[0], {**file_mrs()[1], "iid": 3}], "merge request 2: iid: 3 is not the number in ref"),
+    ([{**file_mrs()[0], "finished": "invalid-date"}], "merge request 1: finished: 'invalid-date' is not an ISO"),
 ])
 def test_a_merge_request_file_that_cannot_be_used_ends_the_run_naming_it(tmp_path, monkeypatch, content, reason):
     project_registry()

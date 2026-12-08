@@ -78,25 +78,31 @@ if args["full"]:
             if ".git" in dirs:
                 out["clones"].append("/".join(where))
             dirs[:] = []
-def question_text(raw):
-    # questions.py keeps the open question as JSON whose "text" is what the ticket was asked.
-    if not raw:
+def question_text(task):
+    # As the console's question(): the words of the question the task waits on now, never an earlier one's.
+    if task["state"] != "needs_input" or not task["question"]:
         return None
     try:
-        words = json.loads(raw)
+        words = json.loads(task["question"])
     except ValueError:
-        words = raw
-    text = words.get("text") if isinstance(words, dict) else words
-    return str(text)[:args["question_limit"]] if text else None
+        return None
+    if not isinstance(words, dict) or words.get("id") != task["question_id"] or not isinstance(words.get("text"), str):
+        return None
+    return words["text"][:args["question_limit"]] or None
 if args.get("repos"):
     # The repositories the agent gets, by the runner's own code: the scope with its subgroups, less exclude_repos.
     try:
         from arceus_runner import integrations
         from arceus_runner.config import load_secrets
         host_client = integrations.build_code_host(cfg, load_secrets(cfg))
-        out["repos"] = [{"id": r.id, "path": r.path, "relative_path": r.relative_path,
-                         "default_branch": r.default_branch, "http_url": r.http_url}
-                        for r in integrations.usable_repos(cfg, host_client.repos())]
+        out["repos"] = []
+        for r in integrations.usable_repos(cfg, host_client.repos()):
+            # The runner's Repo keeps only the HTTPS address; the person clones over SSH as GitLab gives it.
+            project = host_client.client.get_json(f"/api/v4/projects/{r.id}")
+            out["repos"].append({"id": r.id, "path": r.path, "relative_path": r.relative_path,
+                                 "default_branch": r.default_branch,
+                                 "path_with_namespace": project["path_with_namespace"],
+                                 "ssh_url": project["ssh_url_to_repo"]})
     except Exception as e:
         out["repos_error"] = f"{type(e).__name__}: {e}"[:500]
 if args["since"]:
@@ -106,10 +112,11 @@ if args["since"]:
     question = "question" if "question" in columns else "NULL AS question"
     out["tasks"] = []
     for row in db.execute(
-            f"SELECT task_id, state, summary, reason, {question}, review_rounds, ci_attempts, mr_urls, updated_at"
-            " FROM tasks WHERE updated_at >= ? ORDER BY updated_at", (args["since"],)):
+            f"SELECT task_id, state, summary, reason, {question}, question_id, review_rounds, ci_attempts, mr_urls,"
+            " updated_at FROM tasks WHERE updated_at >= ? ORDER BY updated_at", (args["since"],)):
         task = dict(row)
-        task["question"] = question_text(task["question"])
+        task["question"] = question_text(task)
+        del task["question_id"]
         out["tasks"].append(task)
 print(json.dumps(out))
 '''
@@ -208,13 +215,9 @@ def scope(server: dict) -> dict[str, dict]:
         sys.exit(f"coach: the server could not list its repositories: {server['repos_error']}")
     repos = {}
     for repo in server["repos"]:
-        address = urllib.parse.urlsplit(repo["http_url"])
-        full_path = address.path.strip("/").removesuffix(".git")
-        repos[repo["relative_path"]] = {
-            "id": repo["id"], "path": repo["path"], "path_with_namespace": full_path,
-            "default_branch": repo["default_branch"],
-            # The runner keeps only the HTTPS address; coach clones over SSH as the person, as GitLab writes it.
-            "ssh_url_to_repo": f"git@{address.hostname}:{full_path}.git"}
+        repos[repo["relative_path"]] = {"id": repo["id"], "path": repo["path"],
+                                        "path_with_namespace": repo["path_with_namespace"],
+                                        "default_branch": repo["default_branch"], "ssh_url_to_repo": repo["ssh_url"]}
     return repos
 
 
@@ -290,7 +293,7 @@ def well_formed(answer, args: dict) -> bool:
 def repo_shaped(repo) -> bool:
     return (isinstance(repo, dict) and isinstance(repo.get("id"), (int, str)) and names([repo.get("path")])
             and names([repo.get("relative_path")]) and isinstance(repo.get("default_branch"), (str, type(None)))
-            and isinstance(repo.get("http_url"), str) and repo["http_url"].startswith(("https://", "http://")))
+            and names([repo.get("path_with_namespace")]) and names([repo.get("ssh_url")]))
 
 
 def names(value) -> bool:
@@ -423,10 +426,19 @@ def mr_fault(mr, ours: set[str]) -> str:
                          ("state", str), ("finished", str), ("threads", list)):
         if not isinstance(mr.get(field), kinds):
             return f"no {field}"
+    ref = re.fullmatch(r"([\w.-]+(?:/[\w.-]+)+)!(\d+)", mr["ref"])
+    if not ref:
+        return f"ref: {mr['ref']!r} is not <group>/<repository>!<number>"
+    if int(ref.group(2)) != mr["iid"]:
+        return f"iid: {mr['iid']} is not the number in ref {mr['ref']}"
+    try:
+        moment(mr["finished"])
+    except ValueError:
+        return f"finished: {mr['finished']!r} is not an ISO date or time"
     if mr["state"] not in ("merged", "closed"):
-        return f"{mr['ref']} is {mr['state']}; only finished merge requests are read"
+        return f"state: {mr['ref']} is {mr['state']}; only finished merge requests are read"
     if mr["ref"].rpartition("!")[0] not in ours:
-        return f"{mr['ref']} is not in a repository of the project"
+        return f"ref: {mr['ref']} is not in a repository of the project"
     for thread in mr["threads"]:
         if not isinstance(thread, list):
             return f"{mr['ref']}: a thread is not a list of notes"
