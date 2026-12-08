@@ -41,7 +41,7 @@ SERVER = {"tracker_url": "https://tracker.example",
 def nothing_real(tmp_path, monkeypatch):
     monkeypatch.setattr(coach, "HOME", tmp_path / "home")
     monkeypatch.setattr(coach, "token", lambda: "token")
-    monkeypatch.setattr(coach.urllib.request, "urlopen", lambda *a, **k: pytest.fail("network"))
+    monkeypatch.setattr(coach.OPENER, "open", lambda *a, **k: pytest.fail("network"))  # where every GitLab call goes
     monkeypatch.setattr(coach, "read_server", lambda *a: SERVER)
 
 
@@ -767,3 +767,60 @@ def test_two_runs_recorded_at_once_both_keep_their_themes(tmp_path, monkeypatch)
     for thread in threads:
         thread.join()
     assert {t["id"] for t in load()["themes"]["acme"]} == {"waits", "keys"}
+
+
+def test_the_server_finds_clones_as_the_runner_does(tmp_path):
+    home, data = server_home(tmp_path)
+    workspace = home / "workspace"
+    (workspace / "group" / "sub" / "deep" / ".git").mkdir(parents=True)  # subgroups, up to four folders
+    (workspace / "worktree").mkdir()
+    (workspace / "worktree" / ".git").write_text("gitdir: elsewhere")  # a worktree's .git is a file
+    (workspace / ".cache" / "hidden" / ".git").mkdir(parents=True)  # a dot-folder is never a clone
+    (workspace / "linked").symlink_to(workspace / "app")  # nor is a symlink
+    got = read_for_real(tmp_path, home, data)
+    assert got["clones"] == ["app", "group/sub/deep", "openedx/frontend-app-authoring", "worktree"]
+
+
+@pytest.mark.parametrize("found, message", [
+    (FileNotFoundError(), "set GITLAB_TOKEN; merge requests"),  # Linux: no security, no Keychain
+    (subprocess.CompletedProcess([], 44, "", "not found"), "set GITLAB_TOKEN or the Keychain item"),
+    (subprocess.CompletedProcess([], 0, "  \n", ""), "set GITLAB_TOKEN or the Keychain item"),  # blank is none
+])
+def test_a_missing_token_is_said_plainly(monkeypatch, found, message):
+    monkeypatch.undo()  # the autouse fixture replaced token()
+    monkeypatch.setenv("GITLAB_TOKEN", "   ")
+    coach.token.cache_clear()
+
+    def run(*args, **kwargs):
+        if isinstance(found, Exception):
+            raise found
+        return found
+
+    monkeypatch.setattr(coach.subprocess, "run", run)
+    with pytest.raises(SystemExit, match=message):
+        coach.token()
+    coach.token.cache_clear()
+
+
+def test_a_project_without_an_address_is_named_and_another_one_is_unreachable(tmp_path, monkeypatch):
+    coach.save_json(coach.HOME / "registry.json", {"projects": {"acme": {"language": "en"}}})
+    with pytest.raises(SystemExit, match="no ssh address for the project 'acme'"):
+        coach.main(["collect", "acme", "--no-mrs", "--out", str(tmp_path / "runs")])
+    assert "no ssh address" in coach.other_server("beta", {})["unreachable"]
+
+
+def test_enforce_takes_only_the_known_ways():
+    assert coach.check(collected(), [lesson(enforce="lint")]) == []
+    assert any("enforce is one of" in e for e in coach.check(collected(), [lesson(enforce="banana")]))
+
+
+def test_a_lesson_taken_before_comes_back_only_newer_and_held_by_a_check():
+    taken = {"id": "waits", "decision": "taken", "at": "2026-11-11", "decided": "2026-11-11T12:00:00+00:00",
+             "reason": ""}
+    data = collected(earlier_lessons=[taken])
+    back = coach.check(data, [lesson()])  # !2 finished on the 12th, after the decision
+    assert any("a sentence did not hold it" in e for e in back)
+    assert coach.check(data, [lesson(enforce="test")]) == []
+    older = collected(earlier_lessons=[{**taken, "decided": "2026-11-30T00:00:00+00:00"}])
+    assert any("only with a newer merge request" in e for e in coach.check(older, [lesson(enforce="test")]))
+    assert "принят ранее" in coach.report(data, [lesson(enforce="test")])

@@ -34,6 +34,8 @@ HOME = Path(os.environ.get("COACH_HOME", Path.home() / ".config" / "coach"))
 CACHE = Path(os.environ.get("COACH_CACHE", Path.home() / ".cache" / "coach"))
 RUNNER_PYTHON = "/opt/arceus-runner/venv/bin/python"  # setup.sh: RUNNER_OPT/venv
 MAX_LESSONS = 10
+ENFORCE = ("lint", "test", "review", "runner", "instruction")  # SKILL.md's order: cheapest first
+HELD = ("lint", "test", "runner")  # what holds a lesson a sentence already failed to hold
 WORKERS = 8
 HISTORY = "history"  # reviewed in a project's first run: never marked
 # The tasks columns SERVER_READ selects (schema.py: tasks), each with the types it may hold.
@@ -69,15 +71,19 @@ if args["full"]:
     claude = read("~/.claude/CLAUDE.md") or ""
     found = re.search(r"<!-- arceus:agent-notes:begin -->\n?(.*?)<!-- arceus:agent-notes:end -->", claude, re.S)
     out["agent_notes"] = found.group(1) if found else None
+    # As the runner's Cleanup._repos: subgroups up to four folders deep, a .git folder or a worktree's .git file,
+    # never the workspace itself (a git repository of the runner's own), a dot-folder or a symlink.
     ws, out["clones"] = cfg.paths.workspace, []
-    for root, dirs, _ in os.walk(ws):
+    for root, dirs, files in os.walk(ws):
         where = Path(root).relative_to(ws).parts
-        if not where:  # the workspace is a git repository of the runner's own, never a clone
-            dirs[:] = [d for d in dirs if d != ".git"]
-        elif ".git" in dirs or where[1:]:
-            if ".git" in dirs:
-                out["clones"].append("/".join(where))
+        if where and (".git" in dirs or ".git" in files):
+            out["clones"].append("/".join(where))
             dirs[:] = []
+        elif len(where) < 4:
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+        else:
+            dirs[:] = []
+    out["clones"].sort()
 def question_text(task):
     # As the console's question(): the words of the question the task waits on now, never an earlier one's.
     if task["state"] != "needs_input" or not task["question"]:
@@ -159,12 +165,18 @@ def project_of(registry: dict, name: str) -> dict:
 
 @cache
 def token() -> str:
-    if os.environ.get("GITLAB_TOKEN"):
-        return os.environ["GITLAB_TOKEN"].strip()
-    found = subprocess.run(["security", "find-generic-password", "-s", "coach-gitlab", "-w"],
-                           capture_output=True, text=True)
-    if found.returncode:
-        sys.exit("coach: set GITLAB_TOKEN or the Keychain item coach-gitlab (docs/coach.md)")
+    """GITLAB_TOKEN, else the Keychain item coach-gitlab where there is a Keychain (macOS); a blank one is none."""
+    env = os.environ.get("GITLAB_TOKEN", "").strip()
+    if env:
+        return env
+    why = "merge requests are read from GitLab, opened and marked with it; the audit and --mrs-file need none"
+    try:
+        found = subprocess.run(["security", "find-generic-password", "-s", "coach-gitlab", "-w"],
+                               capture_output=True, text=True)
+    except FileNotFoundError:  # no security, so no Keychain: not macOS
+        sys.exit(f"coach: set GITLAB_TOKEN; {why} (docs/coach.md)")
+    if found.returncode or not found.stdout.strip():
+        sys.exit(f"coach: set GITLAB_TOKEN or the Keychain item coach-gitlab; {why} (docs/coach.md)")
     return found.stdout.strip()
 
 
@@ -304,9 +316,28 @@ def read_server(address: str, since: str | None, full: bool, repos: bool = False
     return ssh(address, SERVER_READ, {"since": since, "full": full, "repos": repos, "question_limit": QUESTION_LIMIT})
 
 
+def address_problem(name: str, project: dict) -> str:
+    address = project.get("ssh")
+    if not isinstance(address, str) or not address:
+        return f"no ssh address for the project {name!r} in {HOME / 'registry.json'}"
+    return ""
+
+
+def other_server(name: str, project: dict) -> dict:
+    """Another project's server, which a run goes on without: one that cannot be read is recorded as such."""
+    wrong = address_problem(name, project)
+    if wrong:
+        return {"unreachable": wrong}
+    return read_server(project["ssh"], None, False)
+
+
 def project_server(registry: dict, name: str, since: str | None = None, full: bool = False) -> dict:
     """The project's own server, which coach cannot work without, with the repositories its agent gets."""
-    address = project_of(registry, name)["ssh"]
+    project = project_of(registry, name)
+    wrong = address_problem(name, project)
+    if wrong:
+        sys.exit(f"coach: {wrong}")
+    address = project["ssh"]
     server = read_server(address, since, full, True)
     if "unreachable" in server:
         sys.exit(f"coach: {address} cannot be read: {server['unreachable']}")
@@ -469,7 +500,7 @@ def cmd_collect(args) -> int:
             "earlier_themes": registry["themes"].get(args.project, []), "server": server,
             "others_known": sorted(other for other in registry["projects"] if other != args.project)}
     with ThreadPoolExecutor(WORKERS) as pool:
-        others = {other: pool.submit(read_server, registry["projects"][other]["ssh"], None, False)
+        others = {other: pool.submit(other_server, other, registry["projects"][other])
                   for other in data["others_known"]} if full else {}
         copies = pool.submit(sync_repos, repos, args.project) if full else None
         if args.no_mrs:
@@ -504,6 +535,8 @@ def check(data: dict, lessons: list[dict], themes: list[dict] | None = None) -> 
     finished_on = {mr["ref"]: mr["finished"] for mr in data["mrs"]}
     rejected = {lesson["id"]: lesson.get("decided") or lesson["at"]
                 for lesson in data["earlier_lessons"] if lesson["decision"] == "rejected"}
+    taken = {lesson["id"]: lesson.get("decided") or lesson["at"]
+             for lesson in data["earlier_lessons"] if lesson["decision"] == "taken"}
     ids = [lesson.get("id") for lesson in lessons]
     errors += [f"two lessons share the id {i}" for i in sorted({i for i in ids if i and ids.count(i) > 1})]
     allowed = {"kind": ("review", "audit"), "level": ("project", "arceus")}
@@ -514,6 +547,8 @@ def check(data: dict, lessons: list[dict], themes: list[dict] | None = None) -> 
                 errors.append(f"{where}: no {field}")
             elif field in allowed and lesson[field] not in allowed[field]:
                 errors.append(f"{where}: {field} is one of {', '.join(allowed[field])}")
+        if "enforce" in lesson and lesson["enforce"] not in ENFORCE:  # optional: an audit lesson may have none
+            errors.append(f"{where}: enforce is one of {', '.join(ENFORCE)}")
         cited, failed = set(), False
         for item in lesson.get("evidence") or []:
             if "mr" in item:
@@ -539,6 +574,13 @@ def check(data: dict, lessons: list[dict], themes: list[dict] | None = None) -> 
                           f"{', '.join(unchecked)} were not read in this run (run it with the audit)")
         if lesson.get("level") == "arceus" and unreachable and not lesson.get("notes"):
             errors.append(f"{where}: {', '.join(unreachable)} could not be read; say so in notes")
+        if lesson.get("kind") == "review" and lesson.get("id") in taken:
+            decided = taken[lesson["id"]]
+            if not any(moment(finished_on[ref]) > moment(decided) for ref in cited if ref in finished_on):
+                errors.append(f"{where}: taken on {decided}; it comes back only with a newer merge request")
+            elif lesson.get("enforce") not in HELD:
+                errors.append(f"{where}: taken on {decided} and back again, so a sentence did not hold it; "
+                              f"enforce it with {', '.join(HELD)}")
         if lesson.get("id") in rejected and not any(
                 moment(finished_on[ref]) > moment(rejected[lesson["id"]]) for ref in cited if ref in finished_on):
             errors.append(f"{where}: rejected on {rejected[lesson['id']]}; it comes back only with a newer merge request")
@@ -867,11 +909,13 @@ def report(data: dict, lessons: list[dict]) -> str:
                  f'{"недоступен" if "unreachable" in s else "прочитан"}</span></div>' for name, s in servers) + "</div>",
              f'<p class="muted">{esc(others_line(data))}</p>', stopped_tasks_html(data)]
     earlier = {lesson["id"]: lesson for lesson in data["earlier_lessons"] if lesson["decision"] == "rejected"}
+    taken_before = {lesson["id"] for lesson in data["earlier_lessons"] if lesson["decision"] == "taken"}
     for i, lesson in enumerate(lessons, 1):
         rejected = earlier.get(lesson["id"])
         tags = f'<span class="tag {lesson["level"]}">{LEVEL[lesson["level"]]}</span>'
         tags += '<span class="tag warn">аудит</span>' * (lesson["kind"] == "audit")
         tags += '<span class="tag bad">отклонён ранее</span>' * bool(rejected)
+        tags += '<span class="tag warn">принят ранее</span>' * (lesson["id"] in taken_before)
         notes = [f'Отклонён {rejected["at"]}: {rejected["reason"] or "без причины"}. Повторился после этого.'] \
             if rejected else []
         enforce = f' · {esc(lesson["enforce"])}' if lesson.get("enforce") else ""
