@@ -8,6 +8,8 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -18,11 +20,20 @@ spec = importlib.util.spec_from_file_location("coach", ROOT / "coach" / "skills"
 coach = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(coach)
 
-SERVER = {"code_host": {"url": "https://gitlab.example", "group": "acme", "projects": [], "exclude_repos": [],
+SERVER = {"tracker_url": "https://tracker.example",
+          "code_host": {"url": "https://gitlab.example", "group": "acme", "projects": [], "exclude_repos": [],
                         "include_subgroups": True},
           "bots": ["agent"], "key": "GH", "files": {"project_notes": "notes", "qa": None}, "agent_notes": None,
-          "tasks": [{"task_id": "GH-1400", "state": "failed", "reason": "not one of this task's repositories"},
-                    {"task_id": "GH-1401", "state": "done", "reason": "merge requests merged"}]}
+          # As the runner lists them for its agent: subgroups in, exclude_repos already out.
+          "repos": [{"id": 7, "path": "app", "relative_path": "app", "default_branch": "main",
+                     "http_url": "https://gitlab.example/acme/app.git"},
+                    {"id": 8, "path": "infra", "relative_path": "infra", "default_branch": "main",
+                     "http_url": "https://gitlab.example/acme/infra.git"},
+                    {"id": 9, "path": "web", "relative_path": "nested/web", "default_branch": "main",
+                     "http_url": "https://gitlab.example/acme/nested/web.git"}],
+          "tasks": [{"task_id": "GH-1400", "state": "failed", "reason": "not one of this task's repositories",
+                     "question": None},
+                    {"task_id": "GH-1401", "state": "done", "reason": "merge requests merged", "question": None}]}
 
 
 @pytest.fixture(autouse=True)
@@ -62,7 +73,7 @@ class FakeGitLab:
         if "/merge_requests/" in path:
             pid, iid = path.split("/")[1], int(path.rsplit("/", 1)[1])
             return next(m for m in self.mrs if str(m["project_id"]) == pid and m["iid"] == iid)
-        return next(r for r in self.repos if path == f"projects/{coach.quote_path(r['path_with_namespace'])}")
+        pytest.fail(f"coach asked GitLab for {path}; the repositories come from the server")
 
     def post(self, path, body):
         self.posted.append(path)
@@ -76,8 +87,6 @@ class FakeGitLab:
         self.read.append((path, params))
         if path.endswith("/notes"):
             return [{"body": b["body"]} for b in self.notes.get(path, [])]
-        if path.startswith("groups/"):
-            return self.repos
         if path.endswith("/merge_requests"):
             return [m for m in self.mrs if path == f"projects/{m['project_id']}/merge_requests"
                     and params.get("source_branch", m["source_branch"]) == m["source_branch"]
@@ -140,7 +149,7 @@ def test_the_projects_finished_work_is_read_and_the_rest_skipped():
     discussions = {1: [{"notes": [note(10), note(11, "agent"), note(12, system=True), note(13, None)]}],
                    2: [{"notes": [note(20, system=True)]}]}
     gitlab = FakeGitLab(mrs, commits, discussions)
-    got = coach.collect_mrs(gitlab, SERVER, coach.scope(gitlab, SERVER), {"acme/app!7"}, [], "2026-11-01")
+    got = coach.collect_mrs(gitlab, SERVER, coach.scope(SERVER), {"acme/app!7"}, [], "2026-11-01")
     assert [m["ref"] for m in got] == ["acme/app!1", "acme/app!2", "acme/app!5"]
     assert [(n["id"], n["bot"]) for n in got[0]["threads"][0]] == [(10, False), (11, True), (13, False)]
     assert got[1]["threads"] == [] and "description" in got[1]  # closed: its reason may be the lesson
@@ -148,16 +157,23 @@ def test_the_projects_finished_work_is_read_and_the_rest_skipped():
     assert not any(p.endswith(("/1/commits", "/5/commits")) for p, _ in gitlab.read)  # named in title, branch
 
 
-def test_merge_requests_and_the_audit_take_the_repositories_the_runner_takes():
-    server = {**SERVER, "code_host": {**SERVER["code_host"], "exclude_repos": ["infra"], "include_subgroups": False}}
+def test_merge_requests_and_the_audit_take_the_repositories_the_runners_agent_gets():
+    # The server already left out its exclude_repos and took its subgroups in; coach filters nothing again.
+    server = {**SERVER, "code_host": {**SERVER["code_host"], "exclude_repos": ["nested/web"]},
+              "repos": [r for r in SERVER["repos"] if r["relative_path"] != "infra"]}
     gitlab = FakeGitLab([mr(1, title="GH-1"), mr(2, title="GH-2", repo="infra", pid=8)])
-    repos = coach.scope(gitlab, server)
+    repos = coach.scope(server)
     assert sorted(repos) == ["app", "nested/web"]
-    assert gitlab.read[0] == ("groups/acme/projects", {"with_shared": "false", "archived": "false",
-                                                       "include_subgroups": "false"})
+    assert repos["nested/web"] == {"id": 9, "path": "web", "path_with_namespace": "acme/nested/web",
+                                   "default_branch": "main", "ssh_url_to_repo": "git@gitlab.example:acme/nested/web.git"}
     got = coach.collect_mrs(gitlab, server, repos, set(), [], "2026-11-30T10:00:00+00:00")
-    assert [m["ref"] for m in got] == ["acme/app!1"]  # never a discussion of an excluded repository
+    assert [m["ref"] for m in got] == ["acme/app!1"]  # never a discussion of a repository the agent does not get
     assert ("projects/8/merge_requests", {"updated_after": "2026-11-30T10:00:00+00:00"}) not in gitlab.read
+
+
+def test_a_server_that_could_not_list_its_repositories_stops_the_run():
+    with pytest.raises(SystemExit, match="could not list its repositories: TransientError: 429"):
+        coach.scope({**SERVER, "repos_error": "TransientError: 429"})
 
 
 def test_the_cursor_reaches_gitlab_encoded(monkeypatch):
@@ -169,7 +185,7 @@ def test_the_cursor_reaches_gitlab_encoded(monkeypatch):
 
 def test_named_merge_requests_resolve_by_short_relative_or_full_name():
     gitlab = FakeGitLab([mr(4), mr(22, repo="nested/web", pid=9)], {4: [{"title": "chore"}]})
-    repos = coach.scope(gitlab, SERVER)
+    repos = coach.scope(SERVER)
     for named in (["app!4", "nested/web!22"], ["acme/app!4", "web!22"]):
         got = coach.collect_mrs(gitlab, SERVER, repos, {"acme/app!4"}, named, "2026-11-01")
         assert [m["ref"] for m in got] == ["acme/app!4", "acme/nested/web!22"]
@@ -185,14 +201,6 @@ def test_a_short_name_two_repositories_share_needs_the_full_path():
         coach.find_repo({"x/app": REPOS[0], "y/app": repos["nested/app"]}, "app")
 
 
-def test_a_project_listed_by_repositories_resolves_its_short_names():
-    server = {**SERVER, "code_host": {**SERVER["code_host"], "group": "", "projects": ["acme/app"]}}
-    gitlab = FakeGitLab([mr(1, title="GH-1")])
-    repos = coach.scope(gitlab, server)
-    assert list(repos) == ["app"]
-    assert [m["ref"] for m in coach.collect_mrs(gitlab, server, repos, set(), ["app!1"], "2026-11-01")] == ["acme/app!1"]
-
-
 def test_a_first_full_run_reads_what_a_named_run_reviewed_before_it(tmp_path, monkeypatch):
     coach.save_json(coach.HOME / "registry.json", {"projects": {"acme": {"ssh": "u@vm"}},
                                                     "reviewed": {"acme": {"acme/app!1": coach.HISTORY}}})
@@ -205,7 +213,8 @@ def test_a_first_full_run_reads_what_a_named_run_reviewed_before_it(tmp_path, mo
     assert [m["ref"] for m in coach.load_json(runs[0] / "input.json")["mrs"]] == ["acme/app!1"]
 
 
-BASIC = {"code_host": SERVER["code_host"], "bots": ["agent"], "key": "GH", "files": {"project_notes": None}}
+BASIC = {"tracker_url": "", "code_host": SERVER["code_host"], "bots": ["agent"], "key": "GH",
+         "files": {"project_notes": None}}
 
 
 @pytest.mark.parametrize("answer, read", [
@@ -218,6 +227,9 @@ BASIC = {"code_host": SERVER["code_host"], "bots": ["agent"], "key": "GH", "file
     ({**BASIC, "code_host": {**BASIC["code_host"], "include_subgroups": "false"}}, {}),
     ({**BASIC, "code_host": {**BASIC["code_host"], "exclude_repos": [3]}}, {}),
     ({**BASIC, "agent_notes": None, "clones": []}, {"full": True}),  # the roles' instructions missing
+    ({**BASIC, "tracker_url": None}, {}),
+    (BASIC, {"repos": True}),  # neither the repositories nor why they are missing
+    ({**BASIC, "repos": [{"id": 7, "path": "app", "relative_path": "app"}]}, {"repos": True}),  # no address
 ])
 def test_a_server_that_answers_less_than_it_was_asked_is_unreachable(monkeypatch, answer, read):
     printed = json.dumps(answer)
@@ -228,9 +240,11 @@ def test_a_server_that_answers_less_than_it_was_asked_is_unreachable(monkeypatch
 def test_a_whole_answer_is_read():
     full = {**BASIC, "files": {"project_notes": "n", "architect": None, "qa": None, "secops": None},
             "agent_notes": None, "clones": [],
-            "tasks": [{"task_id": "GH-1", "state": "done", "summary": "s", "reason": None, "review_rounds": 0,
-                       "ci_attempts": 0, "mr_urls": "[]", "updated_at": "2026-11-02"}]}
-    assert coach.well_formed(full, {"since": "2026-11-01", "full": True})
+            "tasks": [{"task_id": "GH-1", "state": "done", "summary": "s", "reason": None, "question": None,
+                       "review_rounds": 0, "ci_attempts": 0, "mr_urls": "[]", "updated_at": "2026-11-02"}],
+            "repos": SERVER["repos"]}
+    assert coach.well_formed(full, {"since": "2026-11-01", "full": True, "repos": True})
+    assert coach.well_formed({**full, "repos": None, "repos_error": "ConfigError: no token"}, {"repos": True})
 
 
 def collected(**over):
@@ -302,6 +316,7 @@ def run_folder(tmp_path, data, lessons, rendered=True):
     coach.save_json(tmp_path / "run" / "lessons.json", lessons)
     if rendered:
         coach.save_json(tmp_path / "run" / "checked.json", lessons)
+        coach.save_json(tmp_path / "run" / "checked-themes.json", [])
     return tmp_path / "run"
 
 
@@ -448,3 +463,286 @@ def test_a_merge_request_opens_in_the_repository_the_short_name_resolves_to(tmp_
     coach.main(command)
     coach.main(command)  # a retry of the same run finds its merge request
     assert gitlab.posted == ["projects/9/merge_requests"]
+
+
+SITE = '''
+from arceus_runner import config, integrations
+REPOS = __REPOS__
+def secrets(cfg):
+    if __FAIL__:
+        raise config.ConfigError(["code_host.token_env: GITLAB_TOKEN is not set"])
+    return None
+class Host:
+    def repos(self):
+        return [integrations.Repo(id=i, path=rel.rsplit("/", 1)[-1], relative_path=rel, default_branch="main",
+                                  archived=False, http_url=f"https://gitlab.example/acme/{rel}.git") for i, rel in REPOS]
+config.load_secrets = secrets
+integrations.build_code_host = lambda cfg, secrets: Host()
+'''
+
+
+def server_home(tmp_path, with_question=True):
+    home, data = tmp_path / "server", tmp_path / "server" / "arceus" / "data"
+    data.mkdir(parents=True)
+    raw = yaml.safe_load((ROOT / "config" / "config.example.yaml").read_text())
+    raw.pop("slack", None)
+    raw["health"].pop("devstack_check", None)
+    raw["code_host"]["include_subgroups"] = True
+    raw["code_host"]["exclude_repos"] = ["devbox/k3d", "openedx/edx-platform"]
+    raw["architect"]["instructions"] = str(data / "architect.md")
+    raw["paths"] = {"workspace": str(home / "workspace"), "db": str(data / "runner.db"),
+                    "project_notes": str(data / "project-notes.md")}
+    (data / "config.yaml").write_text(yaml.safe_dump(raw))
+    (data / "project-notes.md").write_text("notes")
+    (data / "architect.md").write_text("look")
+    for repo in (".", "app", "openedx/frontend-app-authoring"):  # the workspace itself is the runner's repository
+        (home / "workspace" / repo / ".git").mkdir(parents=True, exist_ok=True)
+    question = ", question" if with_question else ""
+    with sqlite3.connect(data / "runner.db") as db:
+        db.execute(f"CREATE TABLE tasks (task_id, state, summary, reason, review_rounds, ci_attempts, mr_urls,"
+                   f" updated_at{question})")
+        rows = [("GH-2", "needs_input", "s", None, 1, 0, "[]", "2026-11-20",
+                 json.dumps({"id": "q1", "text": "Which branch? " + "x" * 5000, "options": ["main"]})),
+                ("GH-3", "failed", "s", "review asked a person", 2, 0, "[]", "2026-11-21", "not json"),
+                ("GH-4", "failed", "s", None, 0, 0, "[]", "2026-11-22", None)]
+        if not with_question:
+            rows = [row[:-1] for row in rows]
+        db.executemany(f"INSERT INTO tasks VALUES ({', '.join('?' * len(rows[0]))})", rows)
+    return home, data
+
+
+def read_for_real(tmp_path, home, data, repos=(), fail=False):
+    site = tmp_path / "site"
+    site.mkdir(exist_ok=True)
+    (site / "sitecustomize.py").write_text(SITE.replace("__REPOS__", repr(list(repos))).replace("__FAIL__", str(fail)))
+    args = {"since": "2026-11-01", "full": True, "repos": True, "question_limit": coach.QUESTION_LIMIT}
+    done = subprocess.run([sys.executable, "-", json.dumps(args)], input=coach.SERVER_READ, capture_output=True,
+                          text=True, check=True, env={**os.environ, "HOME": str(home), "PYTHONPATH": str(site),
+                                                      "ARCEUS_RUNNER_CONFIG": str(data / "config.yaml")})
+    got = json.loads(done.stdout)
+    assert coach.well_formed(got, args)
+    return got
+
+
+def test_the_server_lists_the_repositories_its_agent_gets_and_the_workspace_root_is_no_clone(tmp_path):
+    home, data = server_home(tmp_path)
+    listed = [(1, "app"), (2, "openedx/frontend-app-authoring"), (3, "openedx/edx-platform"), (4, "devbox/k3d")]
+    got = read_for_real(tmp_path, home, data, listed)
+    assert [r["relative_path"] for r in got["repos"]] == ["app", "openedx/frontend-app-authoring"]
+    assert sorted(got["clones"]) == ["app", "openedx/frontend-app-authoring"]
+    assert sorted(coach.scope(got)) == ["app", "openedx/frontend-app-authoring"]
+
+
+def test_a_failed_repository_listing_is_its_own_answer_not_an_empty_scope(tmp_path):
+    home, data = server_home(tmp_path)
+    got = read_for_real(tmp_path, home, data, fail=True)
+    assert "repos" not in got and "GITLAB_TOKEN" in got["repos_error"]
+    with pytest.raises(SystemExit, match="could not list its repositories"):
+        coach.scope(got)
+
+
+def test_a_tasks_question_is_read_as_its_words_cut_to_the_limit_and_an_old_database_has_none(tmp_path):
+    home, data = server_home(tmp_path)
+    tasks = {t["task_id"]: t for t in read_for_real(tmp_path, home, data)["tasks"]}
+    assert tasks["GH-2"]["question"].startswith("Which branch? ")
+    assert len(tasks["GH-2"]["question"]) == coach.QUESTION_LIMIT
+    assert tasks["GH-3"]["question"] == "not json" and tasks["GH-4"]["question"] is None
+    older = tmp_path / "older"
+    home, data = server_home(older, with_question=False)
+    assert all(t["question"] is None for t in read_for_real(older, home, data)["tasks"])
+
+
+@pytest.mark.parametrize("address, argv", [
+    ("raccoon@vm.example:22834", ["-p", "22834", "raccoon@vm.example"]),
+    ("vm.example:2222", ["-p", "2222", "vm.example"]),
+    ("ssh://raccoon@vm.example:22834", ["ssh://raccoon@vm.example:22834"]),
+    ("omnis-arceus", ["omnis-arceus"]),
+])
+def test_an_ssh_address_may_carry_its_port(monkeypatch, address, argv):
+    seen = []
+    monkeypatch.setattr(coach.subprocess, "run", lambda command, **k: (
+        seen.append(command), subprocess.CompletedProcess(command, 255, "", "refused"))[1])
+    coach.ssh(address, "", {})
+    assert seen[0][5:-1] == argv  # after ssh and its two options, before the command
+
+
+def project_registry(others=None):
+    projects = {"acme": {"ssh": "u@vm:22834", "language": "en"}, **(others or {})}
+    coach.save_json(coach.HOME / "registry.json", {"projects": projects})
+
+
+def only_folder(runs):
+    folders = list(runs.iterdir())
+    assert len(folders) == 1
+    return folders[0]
+
+
+def test_the_audit_needs_no_gitlab_token(tmp_path, monkeypatch):
+    project_registry()
+    monkeypatch.setattr(coach, "token", lambda: pytest.fail("the audit read the GitLab token"))
+    monkeypatch.setattr(coach, "GitLab", lambda url: pytest.fail("the audit called GitLab"))
+    monkeypatch.setattr(coach, "sync_repos", lambda repos, name: {rel: {"path": "", "head": ""} for rel in repos})
+    coach.main(["collect", "acme", "--no-mrs", "--out", str(tmp_path / "runs")])
+    data = coach.load_json(only_folder(tmp_path / "runs") / "input.json")
+    assert sorted(data["repos"]) == ["app", "infra", "nested/web"] and data["mrs"] == []
+    assert data["others_known"] == [] and data["others"] == {}
+
+
+def file_mrs():
+    return [{"ref": "acme/app!1", "project_id": 7, "iid": 1, "url": "u1", "title": "t", "state": "merged",
+             "finished": "2026-11-11", "threads": [[{"id": 10, "author": "lead", "at": "2026-11-20", "body": "b"}]]},
+            {"ref": "acme/nested/web!2", "project_id": 9, "iid": 2, "url": "u2", "title": "t", "state": "closed",
+             "finished": "2026-11-12", "threads": [[{"id": 20, "author": "agent", "at": "2026-11-21", "body": "b"}]]}]
+
+
+def test_merge_requests_from_a_file_need_no_token_and_say_where_they_came_from(tmp_path, monkeypatch):
+    project_registry()
+    monkeypatch.setattr(coach, "token", lambda: pytest.fail("the file run read the GitLab token"))
+    source = tmp_path / "mrs.json"
+    coach.save_json(source, file_mrs())
+    coach.main(["collect", "acme", "--no-audit", "--mrs-file", str(source), "--out", str(tmp_path / "runs")])
+    folder = only_folder(tmp_path / "runs")
+    data = coach.load_json(folder / "input.json")
+    assert [m["ref"] for m in data["mrs"]] == ["acme/app!1", "acme/nested/web!2"]
+    assert data["mrs"][1]["threads"][0][0]["bot"] is True  # the server's bot, as read_mr marks it
+    assert data["mrs_source"] == str(source.resolve()) and data["continues"] is False
+    coach.save_json(folder / "lessons.json", [lesson(evidence=[{"mr": "acme/app!1", "note": 10},
+                                                               {"mr": "acme/nested/web!2"}])])
+    coach.main(["render", str(folder)])
+    assert f"MR из файла {source.resolve()}" in (folder / "report.html").read_text()
+
+
+@pytest.mark.parametrize("content, reason", [
+    (None, "cannot be read"),
+    ("{not json", "cannot be read"),
+    ({"mrs": []}, "a list of merge requests"),
+    ([{**file_mrs()[0], "ref": "other/app!1"}], "not in a repository of the project"),
+    ([{**file_mrs()[0], "state": "opened"}], "only finished merge requests"),
+    ([{**file_mrs()[0], "threads": [[{"id": "10"}]]}], "a note needs id, author, at and body"),
+])
+def test_a_merge_request_file_that_cannot_be_used_ends_the_run_naming_it(tmp_path, monkeypatch, content, reason):
+    project_registry()
+    monkeypatch.setattr(coach, "GitLab", lambda url: pytest.fail("a bad file fell back to GitLab"))
+    source = tmp_path / "mrs.json"
+    if isinstance(content, str):
+        source.write_text(content)
+    elif content is not None:
+        coach.save_json(source, content)
+    with pytest.raises(SystemExit, match=f"--mrs-file {source}.*{reason}"):
+        coach.main(["collect", "acme", "--no-audit", "--mrs-file", str(source), "--out", str(tmp_path / "runs")])
+    assert not (tmp_path / "runs").exists()
+
+
+def test_the_report_says_honestly_how_many_other_projects_were_checked(tmp_path):
+    arceus = lesson(level="arceus")
+    alone = collected(others_known=[], others={})
+    assert coach.check(alone, [arceus]) == []
+    assert "Других проектов: 0" in coach.report(alone, [arceus])
+    skipped = collected(others_known=["beta"], others={})
+    assert any("were not read" in e for e in coach.check(skipped, [arceus]))
+    assert "Другие проекты (1) не читались" in coach.report(skipped, [])
+    down = collected(others_known=["beta", "gamma"], others={"beta": {"unreachable": "refused"}, "gamma": SERVER})
+    assert any("say so in notes" in e for e in coach.check(down, [arceus]))
+    assert coach.check(down, [{**arceus, "notes": ["beta unreachable"]}]) == []
+    assert "Других проектов: 2, прочитано 1, недоступно: beta" in coach.report(down, [])
+
+
+def test_the_report_shows_what_a_stopped_task_said_or_that_it_said_nothing():
+    tasks = [{"task_id": "GH-2", "state": "needs_input", "reason": None, "question": "Which branch?"},
+             {"task_id": "GH-3", "state": "failed", "reason": "review asked a person", "question": "Wait for <Dev>?"},
+             {"task_id": "GH-4", "state": "failed", "reason": None, "question": None},
+             {"task_id": "GH-5", "state": "done", "reason": "merged", "question": None}]
+    page = coach.report(collected(server={**SERVER, "tasks": tasks}), [])
+    assert "Which branch?" in page and "review asked a person" in page and "Wait for &lt;Dev&gt;?" in page
+    assert '<a href="https://tracker.example/issue/GH-4"><b>GH-4</b></a>' in page and "Текста нет" in page
+    assert "GH-5" not in page
+
+
+def theme(tid, ref, fixed=False, run="2026-11-01T00:00:00+00:00"):
+    return {"id": tid, "mr": ref, "fixed": fixed, "run": run}
+
+
+def test_a_theme_seen_once_in_each_of_two_runs_makes_a_lesson():
+    one = lesson(evidence=[{"mr": "acme/app!1", "note": 10}])
+    assert coach.check(collected(), [one])  # one merge request in this run only
+    earlier = collected(earlier_themes=[theme("waits", "acme/old!5")])
+    assert coach.check(earlier, [one]) == []
+    assert "acme/old!5 (2026-11-01)" in coach.report(earlier, [one])
+    similar = collected(earlier_themes=[theme("waits-for-ci", "acme/old!5")])  # a like title, another theme
+    assert coach.check(similar, [one])
+    same_mr = collected(earlier_themes=[theme("waits", "acme/app!1")])  # this run's own merge request again
+    assert coach.check(same_mr, [one])
+
+
+def test_a_fixed_theme_that_came_back_and_grep_finds_needs_a_lint_or_test():
+    back = collected(earlier_themes=[theme("waits", "acme/old!5", fixed=True)])
+    returning = lesson(evidence=[{"mr": "acme/app!1", "note": 10}], grep="sleep(")
+    assert any("enforce it with lint or test" in e for e in coach.check(back, [returning]))
+    assert coach.check(back, [{**returning, "enforce": "lint"}]) == []
+    assert coach.check(back, [{**returning, "grep": None}]) == []  # grep cannot find it: a sentence may do
+
+
+@pytest.mark.parametrize("themes", [
+    [{"id": "waits", "mr": "acme/app!9", "fixed": False}],  # not collected
+    [{"id": "waits", "mr": "acme/app!1", "note": 99, "fixed": False}],
+    [{"id": "", "mr": "acme/app!1", "fixed": False}],
+    [{"id": "waits", "mr": "acme/app!1", "fixed": "yes"}],
+])
+def test_a_theme_must_rest_on_what_was_collected(themes):
+    assert coach.check(collected(), [], themes)
+
+
+def themed_run(tmp_path, name, collected_at, themes, lessons=()):
+    folder = run_folder(tmp_path / name, collected(collected_at=collected_at), list(lessons))
+    coach.save_json(folder / "themes.json", themes)
+    coach.save_json(folder / "checked-themes.json", themes)
+    return folder
+
+
+def test_themes_are_remembered_and_a_late_older_run_keeps_the_newer_word(tmp_path):
+    newer = themed_run(tmp_path, "newer", "2026-11-30T10:00:00+00:00",
+                       [{"id": "waits", "mr": "acme/app!1", "fixed": True}])
+    older = themed_run(tmp_path, "older", "2026-11-20T10:00:00+00:00",
+                       [{"id": "waits", "mr": "acme/app!1", "fixed": False},
+                        {"id": "keys", "mr": "acme/app!2", "fixed": False}])
+    coach.main(["record", str(newer)])
+    registry = coach.load_registry()
+    coach.save_json(coach.HOME / "registry.json", {**registry, "projects": {"acme": {"ssh": "u@vm"}}})
+    coach.main(["record", str(older)])
+    kept = {(t["id"], t["mr"]): t for t in coach.load_registry()["themes"]["acme"]}
+    assert kept[("waits", "acme/app!1")]["fixed"] is True
+    assert kept[("keys", "acme/app!2")]["run"] == "2026-11-20T10:00:00+00:00"
+
+
+def test_themes_changed_after_the_report_are_not_recorded(tmp_path):
+    folder = themed_run(tmp_path, "run", "2026-11-30T10:00:00+00:00", [])
+    coach.save_json(folder / "themes.json", [{"id": "waits", "mr": "acme/app!1", "fixed": False}])
+    with pytest.raises(SystemExit, match="render it again"):
+        coach.main(["record", str(folder)])
+
+
+def test_a_broken_registry_stops_coach_and_is_never_written_over(tmp_path):
+    coach.HOME.mkdir(parents=True)
+    (coach.HOME / "registry.json").write_text("{broken")
+    with pytest.raises(SystemExit, match="not valid JSON"):
+        coach.load_registry()
+    assert (coach.HOME / "registry.json").read_text() == "{broken"
+
+
+def test_two_runs_recorded_at_once_both_keep_their_themes(tmp_path, monkeypatch):
+    first = themed_run(tmp_path, "a", "2026-11-30T10:00:00+00:00", [{"id": "waits", "mr": "acme/app!1", "fixed": False}])
+    second = themed_run(tmp_path, "b", "2026-11-30T11:00:00+00:00", [{"id": "keys", "mr": "acme/app!2", "fixed": False}])
+    load = coach.load_registry
+
+    def slow_load():
+        registry = load()
+        time.sleep(0.2)  # long enough for the other record to read the same file without the lock
+        return registry
+
+    monkeypatch.setattr(coach, "load_registry", slow_load)
+    threads = [threading.Thread(target=coach.main, args=(["record", str(folder)],)) for folder in (first, second)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert {t["id"] for t in load()["themes"]["acme"]} == {"waits", "keys"}

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import fcntl
 import html
 import json
 import os
@@ -25,6 +26,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from functools import cache
 from pathlib import Path
 
@@ -35,8 +37,10 @@ MAX_LESSONS = 10
 WORKERS = 8
 HISTORY = "history"  # reviewed in a project's first run: never marked
 # The tasks columns SERVER_READ selects (schema.py: tasks), each with the types it may hold.
-TASK_COLUMNS = {"task_id": str, "state": str, "summary": str, "reason": (str, type(None)), "review_rounds": int,
-                "ci_attempts": int, "mr_urls": str, "updated_at": str}
+TASK_COLUMNS = {"task_id": str, "state": str, "summary": str, "reason": (str, type(None)),
+                "question": (str, type(None)), "review_rounds": int, "ci_attempts": int, "mr_urls": str,
+                "updated_at": str}
+QUESTION_LIMIT = 4000  # characters of a task's question SERVER_READ prints
 # What a repository is checked out with; anything else is read on demand with `git show HEAD:<path>`.
 RULE_FILES = ["**/CLAUDE.md", "**/AGENTS.md", ".claude/", "pyproject.toml", "**/eslint.config.*", "**/.eslintrc*",
               "**/ruff.toml", "**/.importlinter", ".gitlab-ci.yml", "Makefile"]
@@ -54,7 +58,7 @@ def read(path):
     except OSError:
         return None
 host, tracker = cfg.code_host, cfg.tracker
-out = {"code_host": {"url": host.url, "group": getattr(host, "group", ""), "projects": getattr(host, "projects", []),
+out = {"tracker_url": str(getattr(tracker, "url", "") or "").rstrip("/"), "code_host": {"url": host.url, "group": getattr(host, "group", ""), "projects": getattr(host, "projects", []),
                      "include_subgroups": getattr(host, "include_subgroups", True),
                      "exclude_repos": host.exclude_repos},
        "bots": sorted({host.bot_user, tracker.bot_user}), "key": getattr(tracker, "project", ""),
@@ -67,16 +71,46 @@ if args["full"]:
     out["agent_notes"] = found.group(1) if found else None
     ws, out["clones"] = cfg.paths.workspace, []
     for root, dirs, _ in os.walk(ws):
-        if ".git" in dirs or Path(root).relative_to(ws).parts[1:]:
+        where = Path(root).relative_to(ws).parts
+        if not where:  # the workspace is a git repository of the runner's own, never a clone
+            dirs[:] = [d for d in dirs if d != ".git"]
+        elif ".git" in dirs or where[1:]:
             if ".git" in dirs:
-                out["clones"].append(str(Path(root).relative_to(ws)))
+                out["clones"].append("/".join(where))
             dirs[:] = []
+def question_text(raw):
+    # questions.py keeps the open question as JSON whose "text" is what the ticket was asked.
+    if not raw:
+        return None
+    try:
+        words = json.loads(raw)
+    except ValueError:
+        words = raw
+    text = words.get("text") if isinstance(words, dict) else words
+    return str(text)[:args["question_limit"]] if text else None
+if args.get("repos"):
+    # The repositories the agent gets, by the runner's own code: the scope with its subgroups, less exclude_repos.
+    try:
+        from arceus_runner import integrations
+        from arceus_runner.config import load_secrets
+        host_client = integrations.build_code_host(cfg, load_secrets(cfg))
+        out["repos"] = [{"id": r.id, "path": r.path, "relative_path": r.relative_path,
+                         "default_branch": r.default_branch, "http_url": r.http_url}
+                        for r in integrations.usable_repos(cfg, host_client.repos())]
+    except Exception as e:
+        out["repos_error"] = f"{type(e).__name__}: {e}"[:500]
 if args["since"]:
     db = sqlite3.connect(Path(cfg.paths.db).as_uri() + "?mode=ro", uri=True, timeout=30)
     db.row_factory = sqlite3.Row
-    out["tasks"] = [dict(r) for r in db.execute(
-        "SELECT task_id, state, summary, reason, review_rounds, ci_attempts, mr_urls, updated_at FROM tasks"
-        " WHERE updated_at >= ? ORDER BY updated_at", (args["since"],))]
+    columns = {row[1] for row in db.execute("PRAGMA table_info(tasks)")}
+    question = "question" if "question" in columns else "NULL AS question"
+    out["tasks"] = []
+    for row in db.execute(
+            f"SELECT task_id, state, summary, reason, {question}, review_rounds, ci_attempts, mr_urls, updated_at"
+            " FROM tasks WHERE updated_at >= ? ORDER BY updated_at", (args["since"],)):
+        task = dict(row)
+        task["question"] = question_text(task["question"])
+        out["tasks"].append(task)
 print(json.dumps(out))
 '''
 
@@ -99,8 +133,12 @@ def save_json(path: Path, value) -> None:
 
 def load_registry() -> dict:
     path = HOME / "registry.json"
-    registry = load_json(path) if path.exists() else {}
-    for key in ("projects", "reviewed", "cursor", "lessons"):
+    try:
+        registry = load_json(path) if path.exists() else {}
+    except ValueError as e:
+        # Never read as empty: the next record would write over every decision it holds.
+        sys.exit(f"coach: {path} is not valid JSON ({e}); fix it or move it away, nothing was changed")
+    for key in ("projects", "reviewed", "cursor", "lessons", "themes"):
         registry.setdefault(key, {})
     return registry
 
@@ -164,23 +202,20 @@ class GitLab:
         return items
 
 
-def quote_path(path: str) -> str:
-    return urllib.parse.quote(path, safe="")
-
-
-def scope(gitlab: GitLab, server: dict) -> dict[str, dict]:
-    """The project's repositories by their path in it, taken as the runner takes them: gitlab.py group_repos or
-    project_repos, then without exclude_repos."""
-    host = server["code_host"]
-    if host["group"]:
-        prefix = host["group"].rstrip("/") + "/"
-        found = gitlab.paged(f"groups/{quote_path(host['group'])}/projects", with_shared="false", archived="false",
-                             include_subgroups="true" if host.get("include_subgroups", True) else "false")
-        repos = {p["path_with_namespace"].removeprefix(prefix): p for p in found}
-    else:
-        repos = {p["path"]: p for p in (gitlab.get(f"projects/{quote_path(path)}") for path in host["projects"])
-                 if not p.get("archived")}
-    return {rel: p for rel, p in repos.items() if rel not in host["exclude_repos"] and p["path"] not in host["exclude_repos"]}
+def scope(server: dict) -> dict[str, dict]:
+    """The project's repositories by their path in it, as the server's runner lists them for its agent."""
+    if "repos_error" in server:
+        sys.exit(f"coach: the server could not list its repositories: {server['repos_error']}")
+    repos = {}
+    for repo in server["repos"]:
+        address = urllib.parse.urlsplit(repo["http_url"])
+        full_path = address.path.strip("/").removesuffix(".git")
+        repos[repo["relative_path"]] = {
+            "id": repo["id"], "path": repo["path"], "path_with_namespace": full_path,
+            "default_branch": repo["default_branch"],
+            # The runner keeps only the HTTPS address; coach clones over SSH as the person, as GitLab writes it.
+            "ssh_url_to_repo": f"git@{address.hostname}:{full_path}.git"}
+    return repos
 
 
 def find_repo(repos: dict[str, dict], name: str) -> dict:
@@ -203,10 +238,19 @@ def split_mr(item: str) -> tuple[str, str]:
     return repo, iid
 
 
+def ssh_destination(address: str) -> list[str]:
+    """`user@host:port` becomes ssh's own `-p`; `ssh://user@host:port` and an alias of ~/.ssh/config pass as they are."""
+    with_port = re.fullmatch(r"([^/:\s]+):(\d+)", address)
+    if with_port:
+        return ["-p", with_port.group(2), with_port.group(1)]
+    return [address]
+
+
 def ssh(address: str, script: str, args: dict) -> dict:
     command = f"{RUNNER_PYTHON} - {shlex.quote(json.dumps(args))}"
     try:
-        done = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", address, command],
+        done = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", *ssh_destination(address),
+                               command],
                               input=script, capture_output=True, text=True, timeout=120)
     except subprocess.TimeoutExpired:
         return {"unreachable": "timed out"}
@@ -226,13 +270,16 @@ def well_formed(answer, args: dict) -> bool:
     if not isinstance(answer, dict):
         return False
     host, files = answer.get("code_host"), answer.get("files")
-    shaped = (isinstance(host, dict) and isinstance(host.get("url"), str) and isinstance(host.get("group"), str)
+    shaped = (isinstance(answer.get("tracker_url"), str) and isinstance(host, dict) and isinstance(host.get("url"), str) and isinstance(host.get("group"), str)
               and isinstance(host.get("include_subgroups"), bool) and names(host.get("projects")) and names(host.get("exclude_repos")) and names(answer.get("bots"))
               and isinstance(answer.get("key"), str) and isinstance(files, dict) and "project_notes" in files
               and all(isinstance(value, (str, type(None))) for value in files.values()))
     if shaped and args.get("full"):
         shaped = (all(role in files for role in ("architect", "qa", "secops")) and "agent_notes" in answer
                   and isinstance(answer["agent_notes"], (str, type(None))) and names(answer.get("clones")))
+    if shaped and args.get("repos"):
+        shaped = isinstance(answer.get("repos_error"), str) or (
+            isinstance(answer.get("repos"), list) and all(repo_shaped(repo) for repo in answer["repos"]))
     if shaped and args.get("since"):
         tasks = answer.get("tasks")
         shaped = isinstance(tasks, list) and all(isinstance(task, dict) and set(task) == set(TASK_COLUMNS) and all(
@@ -240,18 +287,24 @@ def well_formed(answer, args: dict) -> bool:
     return shaped
 
 
+def repo_shaped(repo) -> bool:
+    return (isinstance(repo, dict) and isinstance(repo.get("id"), (int, str)) and names([repo.get("path")])
+            and names([repo.get("relative_path")]) and isinstance(repo.get("default_branch"), (str, type(None)))
+            and isinstance(repo.get("http_url"), str) and repo["http_url"].startswith(("https://", "http://")))
+
+
 def names(value) -> bool:
     return isinstance(value, list) and all(isinstance(item, str) and item for item in value)
 
 
-def read_server(address: str, since: str | None, full: bool) -> dict:
-    return ssh(address, SERVER_READ, {"since": since, "full": full})
+def read_server(address: str, since: str | None, full: bool, repos: bool = False) -> dict:
+    return ssh(address, SERVER_READ, {"since": since, "full": full, "repos": repos, "question_limit": QUESTION_LIMIT})
 
 
 def project_server(registry: dict, name: str, since: str | None = None, full: bool = False) -> dict:
-    """The project's own server, which coach cannot work without."""
+    """The project's own server, which coach cannot work without, with the repositories its agent gets."""
     address = project_of(registry, name)["ssh"]
-    server = read_server(address, since, full)
+    server = read_server(address, since, full, True)
     if "unreachable" in server:
         sys.exit(f"coach: {address} cannot be read: {server['unreachable']}")
     return server
@@ -343,6 +396,47 @@ def run(command: list[str]) -> str:
     return done.stdout
 
 
+def mrs_from_file(path: Path, server: dict, repos: dict[str, dict]) -> list[dict]:
+    """Merge requests collected outside coach, in the shape read_mr gives them; any fault ends the run."""
+    try:
+        mrs = load_json(path)
+    except (OSError, ValueError) as e:
+        sys.exit(f"coach: --mrs-file {path} cannot be read: {e}")
+    if not isinstance(mrs, list):
+        sys.exit(f"coach: --mrs-file {path}: a list of merge requests is expected")
+    ours = {repo["path_with_namespace"] for repo in repos.values()}
+    bots = set(server["bots"])
+    for i, mr in enumerate(mrs, 1):
+        fault = mr_fault(mr, ours)
+        if fault:
+            sys.exit(f"coach: --mrs-file {path}: merge request {i}: {fault}")
+        for thread in mr["threads"]:
+            for note in thread:
+                note["bot"] = note["author"] in bots
+    return mrs
+
+
+def mr_fault(mr, ours: set[str]) -> str:
+    if not isinstance(mr, dict):
+        return "not an object"
+    for field, kinds in (("ref", str), ("project_id", int), ("iid", int), ("url", str), ("title", str),
+                         ("state", str), ("finished", str), ("threads", list)):
+        if not isinstance(mr.get(field), kinds):
+            return f"no {field}"
+    if mr["state"] not in ("merged", "closed"):
+        return f"{mr['ref']} is {mr['state']}; only finished merge requests are read"
+    if mr["ref"].rpartition("!")[0] not in ours:
+        return f"{mr['ref']} is not in a repository of the project"
+    for thread in mr["threads"]:
+        if not isinstance(thread, list):
+            return f"{mr['ref']}: a thread is not a list of notes"
+        for note in thread:
+            if not (isinstance(note, dict) and isinstance(note.get("id"), int) and isinstance(note.get("author"), str)
+                    and isinstance(note.get("at"), str) and isinstance(note.get("body"), str)):
+                return f"{mr['ref']}: a note needs id, author, at and body"
+    return ""
+
+
 def cmd_collect(args) -> int:
     registry = load_registry()
     project = project_of(registry, args.project)
@@ -351,35 +445,49 @@ def cmd_collect(args) -> int:
     since = args.since or registry["cursor"].get(args.project) or "2000-01-01T00:00:00Z"
     full = not args.no_audit
     server = project_server(registry, args.project, since, full)
-    gitlab = GitLab(server["code_host"]["url"])
-    repos = scope(gitlab, server)
+    repos = scope(server)
     named = numbers(args.mrs or "")
+    from_file = Path(args.mrs_file) if args.mrs_file else None
     # Only a run that read every merge request since the last one moves where the next one starts.
-    data = {"project": args.project, "gitlab": gitlab.url, "language": project.get("language", "en"), "since": since,
-            "collected_at": started, "first_run": first, "continues": not (named or args.no_mrs or args.since),
-            "earlier_lessons": registry["lessons"].get(args.project, []), "server": server}
+    data = {"project": args.project, "gitlab": server["code_host"]["url"].rstrip("/"),
+            "language": project.get("language", "en"), "since": since, "collected_at": started, "first_run": first,
+            "continues": not (named or from_file or args.no_mrs or args.since),
+            "mrs_source": str(from_file.resolve()) if from_file else "gitlab",
+            "earlier_lessons": registry["lessons"].get(args.project, []),
+            "earlier_themes": registry["themes"].get(args.project, []), "server": server,
+            "others_known": sorted(other for other in registry["projects"] if other != args.project)}
     with ThreadPoolExecutor(WORKERS) as pool:
-        others = {other: pool.submit(read_server, p["ssh"], None, False)
-                  for other, p in registry["projects"].items() if other != args.project} if full else {}
+        others = {other: pool.submit(read_server, registry["projects"][other]["ssh"], None, False)
+                  for other in data["others_known"]} if full else {}
         copies = pool.submit(sync_repos, repos, args.project) if full else None
-        # A first run reads the whole history, also what a named run reviewed before it.
-        skip = set() if first else set(registry["reviewed"].get(args.project, {}))
-        data["mrs"] = [] if args.no_mrs else collect_mrs(gitlab, server, repos, skip, named, since)
+        if args.no_mrs:
+            data["mrs"] = []
+        elif from_file:
+            data["mrs"] = mrs_from_file(from_file, server, repos)
+        else:
+            # A first run reads the whole history, also what a named run reviewed before it.
+            skip = set() if first else set(registry["reviewed"].get(args.project, {}))
+            data["mrs"] = collect_mrs(GitLab(data["gitlab"]), server, repos, skip, named, since)
         data["others"] = {other: future.result() for other, future in others.items()}
         data["repos"] = copies.result() if copies else {}
     Path(args.out).mkdir(parents=True, exist_ok=True)
     stamp = started[:19].replace("-", "").replace(":", "").replace("T", "-")
     out = Path(tempfile.mkdtemp(prefix=f"{args.project}-{stamp}-", dir=args.out))  # its own folder, made atomically
     save_json(out / "input.json", data)
-    print(f"{len(data['mrs'])} merge requests, audit {'on' if full else 'off'}; the run's folder: {out}")
+    print(f"{len(data['mrs'])} merge requests from {data['mrs_source']}, audit {'on' if full else 'off'}, "
+          f"{len(repos)} repositories; the run's folder: {out}")
     return 0
 
 
-def check(data: dict, lessons: list[dict]) -> list[str]:
-    """What is wrong with the model's lessons, judged against what was collected."""
+def check(data: dict, lessons: list[dict], themes: list[dict] | None = None) -> list[str]:
+    """What is wrong with the model's lessons and themes, judged against what was collected and remembered."""
     errors = [f"{len(lessons)} lessons, at most {MAX_LESSONS}"] if len(lessons) > MAX_LESSONS else []
     notes = {(mr["ref"], note["id"]) for mr in data["mrs"] for thread in mr["threads"] for note in thread}
     refs = {mr["ref"] for mr in data["mrs"]}
+    errors += theme_errors(themes or [], refs, notes)
+    earlier = earlier_themes(data)
+    unreachable = [name for name, server in data["others"].items() if "unreachable" in server]
+    unchecked = [name for name in data.get("others_known", []) if name not in data["others"]]
     tasks = {task["task_id"]: task for task in data["server"].get("tasks", [])}
     finished_on = {mr["ref"]: mr["finished"] for mr in data["mrs"]}
     rejected = {lesson["id"]: lesson.get("decided") or lesson["at"]
@@ -407,12 +515,48 @@ def check(data: dict, lessons: list[dict]) -> list[str]:
                 failed |= bool(task and task["state"] == "failed")
             elif not exists(data, item.get("file", "")):
                 errors.append(f"{where}: {item} names nothing that was read")
-        if lesson.get("kind") == "review" and len(cited) < 2 and not failed:
-            errors.append(f"{where}: a review lesson needs two merge requests or a task that failed")
+        seen_before = earlier.get(lesson.get("id"), [])
+        if lesson.get("kind") == "review" and len(cited | {theme["mr"] for theme in seen_before}) < 2 and not failed:
+            errors.append(f"{where}: a review lesson needs two merge requests, in this run or remembered from an "
+                          "earlier one, or a task that failed")
+        came_back = cited and any(theme["fixed"] and theme["mr"] not in cited for theme in seen_before)
+        if came_back and lesson.get("grep") and lesson.get("enforce") not in ("lint", "test"):
+            errors.append(f"{where}: fixed before and back again, and grep finds it: enforce it with lint or test")
+        if lesson.get("level") == "arceus" and unchecked:
+            errors.append(f"{where}: an arceus lesson is checked against the other projects, and "
+                          f"{', '.join(unchecked)} were not read in this run (run it with the audit)")
+        if lesson.get("level") == "arceus" and unreachable and not lesson.get("notes"):
+            errors.append(f"{where}: {', '.join(unreachable)} could not be read; say so in notes")
         if lesson.get("id") in rejected and not any(
                 moment(finished_on[ref]) > moment(rejected[lesson["id"]]) for ref in cited if ref in finished_on):
             errors.append(f"{where}: rejected on {rejected[lesson['id']]}; it comes back only with a newer merge request")
     return errors
+
+
+def theme_errors(themes: list[dict], refs: set[str], notes: set[tuple]) -> list[str]:
+    """A theme is one remark seen on one collected merge request: its id is the id a lesson on it carries."""
+    errors = []
+    for i, theme in enumerate(themes, 1):
+        where = f"theme {i} ({theme.get('id', '?') if isinstance(theme, dict) else '?'})"
+        if not isinstance(theme, dict) or not isinstance(theme.get("id"), str) or not theme["id"]:
+            errors.append(f"{where}: no id")
+        elif theme.get("mr") not in refs:
+            errors.append(f"{where}: {theme.get('mr')} was not collected")
+        elif "note" in theme and (theme["mr"], theme["note"]) not in notes:
+            errors.append(f"{where}: note {theme['note']} was not collected")
+        elif not isinstance(theme.get("fixed"), bool):
+            errors.append(f"{where}: fixed is true or false")
+    return errors
+
+
+def earlier_themes(data: dict) -> dict[str, list[dict]]:
+    """The themes earlier runs recorded, by id, without this run's own merge requests."""
+    refs = {mr["ref"] for mr in data["mrs"]}
+    by_id: dict[str, list[dict]] = {}
+    for theme in data.get("earlier_themes", []):
+        if theme["mr"] not in refs:
+            by_id.setdefault(theme["id"], []).append(theme)
+    return by_id
 
 
 def exists(data: dict, file: str) -> bool:
@@ -426,19 +570,25 @@ def exists(data: dict, file: str) -> bool:
                                          capture_output=True).returncode == 0
 
 
-def load_lessons(folder: Path) -> tuple[dict, list[dict]]:
-    data, lessons = load_json(folder / "input.json"), load_json(folder / "lessons.json")
-    errors = check(data, lessons)
+def load_themes(folder: Path) -> list[dict]:
+    path = folder / "themes.json"
+    return load_json(path) if path.exists() else []
+
+
+def load_lessons(folder: Path) -> tuple[dict, list[dict], list[dict]]:
+    data, lessons, themes = load_json(folder / "input.json"), load_json(folder / "lessons.json"), load_themes(folder)
+    errors = check(data, lessons, themes)
     if errors:
-        sys.exit("coach: lessons.json is not usable:\n  " + "\n  ".join(errors))
-    return data, lessons
+        sys.exit("coach: lessons.json or themes.json is not usable:\n  " + "\n  ".join(errors))
+    return data, lessons, themes
 
 
 def cmd_render(args) -> int:
     folder = Path(args.dir)
-    data, lessons = load_lessons(folder)
+    data, lessons, themes = load_lessons(folder)
     write_atomic(folder / "report.html", report(data, lessons))
     save_json(folder / "checked.json", lessons)  # what record reads: the cache may move on before the answer
+    save_json(folder / "checked-themes.json", themes)
     if not lessons:
         print(f"no lessons -> {folder / 'report.html'}; record {folder} to finish the run")
         return 0
@@ -454,9 +604,11 @@ def cmd_render(args) -> int:
 def cmd_record(args) -> int:
     folder = Path(args.dir)
     data = load_json(folder / "input.json")
-    if not (folder / "checked.json").exists() or load_json(folder / "lessons.json") != load_json(folder / "checked.json"):
-        sys.exit("coach: lessons.json changed after the report; render it again and ask again")
-    lessons = load_json(folder / "checked.json")
+    rendered = (folder / "checked.json").exists() and (folder / "checked-themes.json").exists()
+    if not rendered or load_json(folder / "lessons.json") != load_json(folder / "checked.json") \
+            or load_themes(folder) != load_json(folder / "checked-themes.json"):
+        sys.exit("coach: lessons.json or themes.json changed after the report; render it again and ask again")
+    lessons, themes = load_json(folder / "checked.json"), load_json(folder / "checked-themes.json")
     name, today = data["project"], dt.date.today().isoformat()
     decided = [(n, "taken", "") for n in args.take] + [(n, "later", "") for n in args.later]
     decided += [(n.partition("=")[0], "rejected", n.partition("=")[2].strip()) for n in args.reject]
@@ -471,6 +623,12 @@ def cmd_record(args) -> int:
     if twice:
         sys.exit(f"coach: lesson {', '.join(twice)} has two decisions; give one")
     decided_at = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    with registry_lock():
+        return record_locked(data, lessons, themes, decided, today, decided_at, folder)
+
+
+def record_locked(data, lessons, themes, decided, today, decided_at, folder) -> int:
+    name = data["project"]
     registry = load_registry()
     kept = {lesson["id"]: lesson for lesson in registry["lessons"].get(name, [])}
     applied, superseded = [], []
@@ -485,6 +643,7 @@ def cmd_record(args) -> int:
                               "run": data["collected_at"], "decision": decision, "reason": reason,
                               "evidence": sorted({item["mr"] for item in lesson["evidence"] if "mr" in item})}
     registry["lessons"][name] = list(kept.values())
+    registry["themes"][name] = merged_themes(registry["themes"].get(name, []), themes, data["collected_at"])
     reviewed = registry["reviewed"].setdefault(name, {})
     for mr in data["mrs"]:
         if reviewed.get(mr["ref"]) != HISTORY:
@@ -499,10 +658,29 @@ def cmd_record(args) -> int:
     return 0
 
 
+@contextmanager
+def registry_lock():
+    """One record at a time: two runs recorded together would each write over the other's decisions."""
+    HOME.mkdir(parents=True, exist_ok=True)
+    with open(HOME / "registry.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def merged_themes(kept: list[dict], themes: list[dict], run: str) -> list[dict]:
+    """One entry per theme and merge request; a later run's word on it stands, whatever order runs are recorded in."""
+    by_key = {(theme["id"], theme["mr"]): theme for theme in kept}
+    for theme in themes:
+        key = (theme["id"], theme["mr"])
+        if by_key.get(key, {}).get("run", "") <= run:
+            by_key[key] = {"id": theme["id"], "mr": theme["mr"], "fixed": theme["fixed"], "run": run}
+    return sorted(by_key.values(), key=lambda theme: (theme["id"], theme["mr"]))
+
+
 def cmd_mr(args) -> int:
     server = project_server(load_registry(), args.project)
     gitlab = GitLab(server["code_host"]["url"])
-    repo = find_repo(scope(gitlab, server), args.repo)
+    repo = find_repo(scope(server), args.repo)
     opened = gitlab.paged(f"projects/{repo['id']}/merge_requests", source_branch=args.branch, state="opened")
     if opened:  # a retry of the same run
         print(opened[0]["web_url"])
@@ -527,7 +705,7 @@ def cmd_mark(args) -> int:
     gitlab, reviewed = GitLab(server["code_host"]["url"]), registry["reviewed"].get(data["project"], {})
     if gitlab.url != data["gitlab"]:
         sys.exit(f"coach: the project now uses {gitlab.url}, the run read {data['gitlab']}; nothing marked")
-    repos = scope(gitlab, server)
+    repos = scope(server)
     for item in numbers(args.mrs):
         repo, iid = split_mr(item)
         ref = f"{find_repo(repos, repo)['path_with_namespace']}!{iid}"
@@ -614,6 +792,51 @@ def diff_html(change: str) -> str:
                                for line in change.splitlines()) + "</pre>"
 
 
+def others_line(data: dict) -> str:
+    known = data.get("others_known", [])
+    if known and not data["others"]:
+        return f"Другие проекты ({len(known)}) не читались: запуск без аудита"
+    unreachable = [name for name, server in data["others"].items() if "unreachable" in server]
+    line = f"Других проектов: {len(known)}"
+    if known:
+        line += f", прочитано {len(known) - len(unreachable)}"
+    if unreachable:
+        line += f", недоступно: {', '.join(unreachable)}"
+    return line
+
+
+def task_link(data: dict, task_id: str) -> str:
+    base = data["server"].get("tracker_url", "")
+    if not base:
+        return f"<b>{esc(task_id)}</b>"
+    return f'<a href="{esc(base)}/issue/{urllib.parse.quote(task_id)}"><b>{esc(task_id)}</b></a>'
+
+
+def stopped_tasks_html(data: dict) -> str:
+    """The failed and waiting tasks with the words they stopped on: a reason code alone has misled before."""
+    stopped = [task for task in data["server"].get("tasks", []) if task["state"] in ("failed", "needs_input")]
+    if not stopped:
+        return ""
+    rows = []
+    for task in stopped:
+        texts = [text for text in (task.get("reason"), task.get("question")) if text]
+        said = "".join(f"<blockquote>{esc(text)}</blockquote>" for text in texts) or \
+            '<p class="muted">Текста нет: открой задачу.</p>'
+        rows.append(f'<div class="lesson">{task_link(data, task["task_id"])} '
+                    f'<span class="tag {"bad" if task["state"] == "failed" else "warn"}">{esc(task["state"])}</span>'
+                    f'{said}</div>')
+    return '<div class="label">Остановившиеся задачи</div>' + "".join(rows)
+
+
+def earlier_html(data: dict, lesson: dict) -> str:
+    seen = earlier_themes(data).get(lesson["id"], [])
+    if not seen:
+        return ""
+    items = ", ".join(f'{esc(theme["mr"])} ({esc(theme["run"][:10])}{", исправлено" if theme["fixed"] else ""})'
+                      for theme in seen)
+    return f'<p class="note">Встречалось в прошлых запусках: {items}</p>'
+
+
 def report(data: dict, lessons: list[dict]) -> str:
     servers = [(data["project"], data["server"]), *data["others"].items()]
     tiles = [("MR разобрано", len(data["mrs"])),
@@ -621,12 +844,16 @@ def report(data: dict, lessons: list[dict]) -> str:
              ("Уроки для Arceus", sum(lesson["level"] == "arceus" for lesson in lessons)),
              ("Находки аудита", sum(lesson["kind"] == "audit" for lesson in lessons))]
     first = " · первый запуск, без отметок" if data["first_run"] else ""
+    source = data.get("mrs_source", "gitlab")
+    origin = "" if source == "gitlab" else f" · MR из файла {esc(source)}"
     parts = [f"<h1>Coach · {esc(data['project'])}</h1>",
-             f'<p class="muted">MR с {esc(data["since"][:10])}{first} · собрано {esc(data["collected_at"][:10])}</p>',
+             f'<p class="muted">MR с {esc(data["since"][:10])}{first}{origin} · собрано '
+             f'{esc(data["collected_at"][:10])}</p>',
              '<div class="tiles">' + "".join(f'<div class="tile">{t}<b>{n}</b></div>' for t, n in tiles) + "</div>",
              '<div class="servers">' + "".join(
                  f'<div class="server"><b>{esc(name)}</b> <span class="tag {"bad" if "unreachable" in s else "good"}">'
-                 f'{"недоступен" if "unreachable" in s else "прочитан"}</span></div>' for name, s in servers) + "</div>"]
+                 f'{"недоступен" if "unreachable" in s else "прочитан"}</span></div>' for name, s in servers) + "</div>",
+             f'<p class="muted">{esc(others_line(data))}</p>', stopped_tasks_html(data)]
     earlier = {lesson["id"]: lesson for lesson in data["earlier_lessons"] if lesson["decision"] == "rejected"}
     for i, lesson in enumerate(lessons, 1):
         rejected = earlier.get(lesson["id"])
@@ -638,7 +865,7 @@ def report(data: dict, lessons: list[dict]) -> str:
         enforce = f' · {esc(lesson["enforce"])}' if lesson.get("enforce") else ""
         parts += [f'<article class="lesson"><div class="head"><span class="muted">#{i}</span>'
                   f'<h3>{esc(lesson["title"])}</h3>{tags}</div><p>{esc(lesson["what"])}</p>',
-                  strip_html(data, lesson["evidence"]),
+                  strip_html(data, lesson["evidence"]), earlier_html(data, lesson),
                   '<div class="label">Доказательства</div>' + "".join(evidence_html(data, e) for e in lesson["evidence"]),
                   f'<div class="label">Куда</div><p><code>{esc(lesson["target"])}</code>{enforce}</p>',
                   diff_html(lesson["change"]),
@@ -660,9 +887,11 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("collect", help="read GitLab and the servers into DIR/input.json")
     p.add_argument("project", help="a project of the registry")
     p.add_argument("--out", required=True, help="where the run's own folder is made")
-    p.add_argument("--mrs", help="only these merge requests: omnis!190,omnis!191")
+    which = p.add_mutually_exclusive_group()
+    which.add_argument("--mrs", help="only these merge requests: omnis!190,omnis!191")
+    which.add_argument("--mrs-file", help="merge requests collected outside coach (JSON, as input.json holds them)")
+    which.add_argument("--no-mrs", action="store_true", help="the audit only")
     p.add_argument("--since", help="merge requests updated since this ISO date instead of the last run")
-    p.add_argument("--no-mrs", action="store_true", help="the audit only")
     p.add_argument("--no-audit", action="store_true", help="the merge requests only")
     p.set_defaults(fn=cmd_collect)
     p = sub.add_parser("render", help="check DIR/lessons.json and write report.html and decisions.json")
